@@ -1,0 +1,27 @@
+# Build artifacts
+build/
+out/
+.vs/
+*.asi
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+*.tlog
+*.lastbuildstate
+
+# Third-party SDKs (fetched via scripts/fetch_sdks.ps1)
+third_party/
+
+# Local logs / runtime outputs
+*.log
+*.tmp
+values.ini
+convoy_presets.ini
+posts.ini
