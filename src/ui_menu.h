@@ -40,6 +40,7 @@ private:
     std::deque<SlotUiCtx> slot_ctxs_;
     std::vector<KeroItem> slot_items_;
     std::vector<std::string> last_slot_labels_;
+    std::vector<int> last_slot_occupied_;
 };
 
 } // namespace convoy

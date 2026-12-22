@@ -17,6 +17,8 @@ public:
     ViceHookNativeAdapter(const KeroseneApiV1* api, Diagnostics& diag);
     ~ViceHookNativeAdapter() override;
 
+    void configure_vehicle_catalog(const std::string& addon_data_dir);
+
     PlayerSnapshot query_player() override;
     bool entity_exists(const EntityRef& e) override;
     bool entity_is_dead(const EntityRef& e) override;

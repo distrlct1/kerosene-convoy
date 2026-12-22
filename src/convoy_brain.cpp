@@ -45,6 +45,7 @@ void ConvoyBrain::deploy_all(double now_s) {
 }
 
 void ConvoyBrain::dismiss_all(double now_s) {
+    player_down_stopped_ = false;
     driving_.clear_pack_order();
     combat_.clear_marked_target();
     fleet_.dismiss_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
@@ -54,6 +55,7 @@ void ConvoyBrain::dismiss_all(double now_s) {
 
 void ConvoyBrain::reset_all(double now_s) {
     fleet_holding_ = false;
+    player_down_stopped_ = false;
     driving_.clear_pack_order();
     combat_.clear_marked_target();
     fleet_.reset_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
@@ -192,6 +194,22 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
     fleet_.advance_clock(now_s);
     if (now_s < stabilized_after_s_) return;
 
+    const PlayerSnapshot player = adapter_.query_player();
+    if (!player.valid || !player.alive) {
+        if (!player_down_stopped_) {
+            for (auto& u : units_) {
+                if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
+                    continue;
+                }
+                driving_.stop_companion_chase(u, now_s);
+            }
+            driving_.clear_pack_order();
+            player_down_stopped_ = true;
+        }
+        return;
+    }
+    player_down_stopped_ = false;
+
     // 1. Advance async spawn queue (frame-sliced, max 2/frame)
     spawner_.tick(adapter_, now_s, [this, now_s](const SpawnResult& res) {
         fleet_.handle_spawn_result(units_, res, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
@@ -200,9 +218,6 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
     });
 
     if (!fleet_.is_deployed()) return;
-
-    const PlayerSnapshot player = adapter_.query_player();
-    if (!player.valid || !player.alive) return;
 
     driving_.update_pack_order(player, units_, now_s);
 
@@ -253,9 +268,11 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
     u.distance_to_leader_m = distance_3d(unit_pos, player.position);
     u.health_ratio = adapter_.get_entity_health_ratio(u.crew[0]);
 
-    // Real-damage-only auto repair (Kerosene #256 lesson)
-    if (config_.veh_auto_repair && u.vehicle.valid() && adapter_.entity_exists(u.vehicle)) {
+    // Auto-repair throttled per unit to at most once every 1.5 s.
+    if (config_.veh_auto_repair && u.vehicle.valid() && adapter_.entity_exists(u.vehicle) &&
+        (now_s - u.last_auto_repair_s) >= 1.5) {
         adapter_.auto_repair_if_damaged(u.vehicle);
+        u.last_auto_repair_s = now_s;
     }
 
     // Hold Stay order

@@ -231,13 +231,19 @@ void ConvoyController::set_ped_no_knockoff(bool enabled) {
 void ConvoyController::set_veh_indestructible(bool enabled) {
     config_.veh_indestructible = enabled;
     brain_.sync_live_config();
+    save_active_preset();
 }
 
-void ConvoyController::set_veh_auto_repair(bool enabled) { config_.veh_auto_repair = enabled; }
+void ConvoyController::set_veh_auto_repair(bool enabled) {
+    config_.veh_auto_repair = enabled;
+    brain_.sync_live_config();
+    save_active_preset();
+}
 
 void ConvoyController::set_veh_bulletproof_tires(bool enabled) {
     config_.veh_bulletproof_tires = enabled;
     brain_.sync_live_config();
+    save_active_preset();
 }
 
 void ConvoyController::set_veh_top_speed_mod(float value) {

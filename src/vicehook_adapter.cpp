@@ -56,6 +56,12 @@ ViceHookNativeAdapter::~ViceHookNativeAdapter() {
     revert_all_hygiene();
 }
 
+void ViceHookNativeAdapter::configure_vehicle_catalog(const std::string& addon_data_dir) {
+    catalog_.load_kerosene_vehicle_lists(addon_data_dir, [this](const char* name) {
+        return spawner_.resolve_model_key(name);
+    });
+}
+
 PlayerSnapshot ViceHookNativeAdapter::query_player() {
     PlayerSnapshot snap;
     const Entity ped = PLAYER::PLAYER_PED_ID();

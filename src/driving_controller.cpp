@@ -14,6 +14,8 @@ constexpr float  kStuckDispThresholdM    = 1.5f;
 constexpr float  kPackSwapMinSpeedMps    = 5.0f;
 constexpr float  kPackSwapLeadMarginM    = 6.0f;
 constexpr double kPackSwapCooldownS      = 1.5;
+constexpr float  kRacingOffSpeedMps      = 4.0f;
+constexpr float  kRacingOnSpeedMps       = 7.0f;
 
 } // namespace
 
@@ -282,6 +284,13 @@ void DrivingController::refresh_vehicle_escort(
                                    target_ped.a, 0.0f, chase_flags, actual_speed, dist_to_target,
                                    "dispatch_companion_chase");
             }
+        }
+        if (player.speed_mps < kRacingOffSpeedMps && u.veh_racing_applied) {
+            adapter_.set_vehicle_is_racing(u.vehicle, false);
+            u.veh_racing_applied = false;
+        } else if (player.speed_mps >= kRacingOnSpeedMps && !u.veh_racing_applied) {
+            adapter_.set_vehicle_is_racing(u.vehicle, true);
+            u.veh_racing_applied = true;
         }
         return;
     }

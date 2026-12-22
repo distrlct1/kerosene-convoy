@@ -88,6 +88,7 @@ private:
     std::vector<ConvoyUnit> units_;
     int rr_cursor_ = 0;
     bool fleet_holding_ = false;
+    bool player_down_stopped_ = false;
     double last_now_s_ = 0.0;
     double stabilized_after_s_ = 0.0;
     double last_save_or_load_s_ = -100.0;

@@ -54,9 +54,10 @@ void UiMenu::rebuild_fleet_page() {
     slot_ctxs_.clear();
     slot_items_.assign(static_cast<size_t>(cap), 0);
     last_slot_labels_.assign(static_cast<size_t>(cap), std::string());
+    last_slot_occupied_.assign(static_cast<size_t>(cap), -1);
 
     if (KEROSENE_API_HAS(api_, add_header)) {
-        api_->add_header(c, fleet_page_, "Fleet Slots (Select to Remove Driver)");
+        api_->add_header(c, fleet_page_, "Active Fleet (Select a Car to Remove)");
     }
 
     for (int i = 0; i < cap; ++i) {
@@ -65,7 +66,7 @@ void UiMenu::rebuild_fleet_page() {
         std::snprintf(label, sizeof(label), "Slot %d: Empty", i + 1);
         slot_items_[i] = api_->add_action(
             c, fleet_page_, label,
-            "Select to remove this driver. The car stays intact.",
+            "Empty fleet slot. Aim at or sit near a car and choose Add Target Car to Fleet.",
             [](void* u) {
                 auto* sc = static_cast<SlotUiCtx*>(u);
                 const FleetSlotView before = sc->self->controller_.fleet_slot_view(sc->slot_index);
@@ -146,6 +147,17 @@ void UiMenu::sync_fleet_labels() {
                 last_slot_labels_[i] = label;
                 api_->item_set_label(api_->context, slot_items_[i], label);
             }
+            if (KEROSENE_API_HAS(api_, item_set_description) && i < static_cast<int>(last_slot_occupied_.size())) {
+                const int occupied = (v.has_vehicle || v.driver_status != DriverStatus::None) ? 1 : 0;
+                if (last_slot_occupied_[i] != occupied) {
+                    last_slot_occupied_[i] = occupied;
+                    api_->item_set_description(
+                        api_->context, slot_items_[i],
+                        occupied
+                            ? "Click to remove this car from your active fleet (dismisses driver; keeps the car in the world)."
+                            : "Empty fleet slot. Aim at or sit near a car and choose Add Target Car to Fleet.");
+                }
+            }
         }
     }
 
@@ -168,6 +180,7 @@ void UiMenu::build(const KeroseneApiV1* api) {
     slot_ctxs_.clear();
     slot_items_.clear();
     last_slot_labels_.clear();
+    last_slot_occupied_.clear();
     if (!api) return;
     void* c = api->context;
     const ConvoyConfig& cfg = controller_.config();
@@ -259,11 +272,25 @@ void UiMenu::build(const KeroseneApiV1* api) {
             static_cast<UiMenu*>(u)->controller_.set_warp_enabled(v != 0);
         }, this));
 
-    keep(api->add_toggle(c, adv, "Protect Escort Cars",
-        "Prevents tire bursts and repairs minor escort damage.",
-        controller_.protect_escort_cars() ? 1 : 0,
+    keep(api->add_toggle(c, adv, "Bulletproof Tires",
+        "Prevents escort tires from bursting.",
+        cfg.veh_bulletproof_tires ? 1 : 0,
         [](void* u, int32_t v) {
-            static_cast<UiMenu*>(u)->controller_.set_protect_escort_cars(v != 0);
+            static_cast<UiMenu*>(u)->controller_.set_veh_bulletproof_tires(v != 0);
+        }, this));
+
+    keep(api->add_toggle(c, adv, "Auto-Repair",
+        "Repairs escort cars when damaged (checks every 1.5 s).",
+        cfg.veh_auto_repair ? 1 : 0,
+        [](void* u, int32_t v) {
+            static_cast<UiMenu*>(u)->controller_.set_veh_auto_repair(v != 0);
+        }, this));
+
+    keep(api->add_toggle(c, adv, "Indestructible",
+        "Fixes existing dents and makes escort cars invincible.",
+        cfg.veh_indestructible ? 1 : 0,
+        [](void* u, int32_t v) {
+            static_cast<UiMenu*>(u)->controller_.set_veh_indestructible(v != 0);
         }, this));
 
     keep(api->add_toggle(c, adv, "Show Target & Fleet HUD",

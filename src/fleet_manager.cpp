@@ -104,6 +104,7 @@ void FleetManager::deploy_all(
         u.consecutive_faults = 0;
         u.stuck_attempts = 0;
         u.stuck_timer_s = 0.0;
+        u.last_auto_repair_s = -10.0;
         u.last_progress_pos = spawn_pos;
         u.is_holding_stay = false;
         u.posted = false;
@@ -167,6 +168,7 @@ void FleetManager::cleanup_unit_entities(ConvoyUnit& u) {
     u.crew_alive_count = 0;
     u.pending_vehicle_spawn = false;
     u.pending_crew_spawns = 0;
+    u.last_auto_repair_s = -10.0;
     driving_.reset_drive_tracking(u, last_now_s_);
 }
 
@@ -354,6 +356,7 @@ AdoptResult FleetManager::adopt_closest_vehicle(
     u.consecutive_faults = 0;
     u.stuck_attempts = 0;
     u.stuck_timer_s = 0.0;
+    u.last_auto_repair_s = -10.0;
     u.last_progress_pos = veh_pos;
     u.is_holding_stay = false;
     u.posted = false;
@@ -464,6 +467,7 @@ bool FleetManager::remove_driver(
     u.consecutive_faults = 0;
     u.stuck_attempts = 0;
     u.stuck_timer_s = 0.0;
+    u.last_auto_repair_s = -10.0;
     transition(u, UnitState::Unspawned, now_s);
     if (active_unit_count(units) == 0) {
         deployed_ = false;
@@ -572,7 +576,7 @@ void FleetManager::handle_spawn_result(
 void FleetManager::apply_unit_hygiene(ConvoyUnit& u, bool enable) {
     if (u.vehicle.valid()) {
         if (enable) {
-            if (config_.veh_indestructible || u.veh_indestructible_applied) {
+            if (config_.veh_indestructible != u.veh_indestructible_applied) {
                 adapter_.set_vehicle_indestructible(u.vehicle, config_.veh_indestructible);
                 u.veh_indestructible_applied = config_.veh_indestructible;
             }

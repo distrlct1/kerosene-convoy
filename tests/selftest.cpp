@@ -13,6 +13,7 @@
 #include "preset_store.h"
 #include "spawn_manager.h"
 #include "ui_strings.h"
+#include "vehicle_catalog.h"
 
 #include <cmath>
 #include <cstdio>
@@ -1458,6 +1459,224 @@ void test_dynamic_pack_ordering() {
     CHECK(brain.last_pack_swap_s() < 0.0, "reset_all resets last_pack_swap_s_");
 }
 
+void test_wasted_indestructible_and_racing_hysteresis() {
+    using namespace convoy;
+    auto count_call = [](const std::vector<std::string>& log, const char* name) -> int {
+        int n = 0;
+        for (const auto& s : log) {
+            if (s == name) ++n;
+        }
+        return n;
+    };
+
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.heading_rad = 0.0f;
+    adapter.player.speed_mps = 15.0f;
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 2;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.warp_enabled = false;
+    cfg.veh_indestructible = false;
+    cfg.slots[0].crew_count = 1;
+    cfg.slots[1].crew_count = 1;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    ConvoyController controller(brain, cfg);
+    double now = 0.0;
+
+    // Adopt veh0 into slot 0 and tick into Clip A Escorting.
+    EntityRef veh0{9001, 0x1};
+    adapter.exists[9001] = true;
+    adapter.dead[9001] = false;
+    adapter.locked[9001] = false;
+    adapter.entity_pos[9001] = {0.0f, 80.0f, 0.0f};
+    adapter.nearby_vehicles = {veh0};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "adopt veh0 into slot 0");
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).state == UnitState::Escorting, "slot 0 reaches Escorting");
+    CHECK(adapter.vehicle_racing[veh0.a], "slot 0 has racing enabled at 15 m/s");
+    const uint64_t drv0 = brain.unit(0).crew[0].a;
+
+    // Queue a pending ped spawn in slot 1 to verify spawner_.tick() pauses while dead.
+    EntityRef veh1{9002, 0x1};
+    adapter.exists[9002] = true;
+    adapter.dead[9002] = false;
+    adapter.locked[9002] = false;
+    adapter.entity_pos[9002] = {0.0f, 60.0f, 0.0f};
+    adapter.nearby_vehicles = {veh1};
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 1, "adopt veh1 into slot 1");
+    CHECK(brain.unit(1).state == UnitState::Spawning, "slot 1 pending spawn");
+
+    // A. Wasted safety stop: skips spawner_.tick(), stops Clip A, clears pack_order_.
+    adapter.call_log.clear();
+    adapter.player.alive = false;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(1).state == UnitState::Spawning, "spawner_.tick() skipped while player dead");
+    CHECK(count_call(adapter.call_log, "clear_ped_tasks") >= 1, "Wasted calls clear_ped_tasks");
+    CHECK(count_call(adapter.call_log, "clear_vehicle_tasks") >= 1, "Wasted calls clear_vehicle_tasks");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_false") >= 1, "Wasted reverts racing flag");
+    CHECK(!adapter.vehicle_racing[veh0.a], "veh0 racing is false while dead");
+    CHECK(brain.pack_order().empty(), "Wasted clears pack_order_");
+
+    // Respawn with new player.ped handle {99, 0}: re-acquires without per-tick restart.
+    const EntityRef respawn_ped{99, 0};
+    adapter.player.alive = true;
+    adapter.player.ped = respawn_ped;
+    adapter.player.in_vehicle = true;
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0] == respawn_ped, "respawn re-acquires new player.ped handle");
+    CHECK(!brain.pack_order().empty(), "pack_order_ rebuilt after respawn");
+    CHECK(brain.unit(1).state == UnitState::Escorting, "slot 1 resumes spawning and reaches Escorting after respawn");
+    const int chase_after_respawn = adapter.companion_follow_calls;
+    for (int i = 0; i < 5; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.companion_follow_calls == chase_after_respawn, "no repeated Clip A dispatch after respawn");
+
+    // B. Indestructible Cars toggle applies immediately and reverts on toggle-off and remove_driver().
+    controller.set_veh_indestructible(true);
+    CHECK(adapter.indestructible[veh0.a], "Indestructible Cars toggle on applies immediately");
+    controller.set_veh_indestructible(false);
+    CHECK(!adapter.indestructible[veh0.a], "Indestructible Cars toggle off reverts immediately");
+    controller.set_veh_indestructible(true);
+    CHECK(adapter.indestructible[veh0.a], "Indestructible Cars re-enabled");
+    CHECK(brain.remove_driver(0, now), "remove_driver slot 0 succeeds");
+    CHECK(!adapter.indestructible[veh0.a] && adapter.exists[veh0.a], "remove_driver reverts indestructible and keeps car");
+
+    // C. Low-speed racing hysteresis on slot 1 (already Escorting at 15 m/s).
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(1).state == UnitState::Escorting, "slot 1 reaches Escorting");
+    CHECK(adapter.vehicle_racing[veh1.a], "slot 1 racing starts true at 15 m/s");
+    const int chase_before_hyst = adapter.companion_follow_calls;
+
+    adapter.call_log.clear();
+    adapter.player.speed_mps = 3.5f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(!adapter.vehicle_racing[veh1.a], "racing turns off below 4.0 m/s");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_false") == 1, "racing off called once (no spam)");
+    CHECK(adapter.companion_follow_calls == chase_before_hyst, "racing off does not restart TASK_VEHICLE_CHASE");
+
+    adapter.call_log.clear();
+    adapter.player.speed_mps = 5.5f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(!adapter.vehicle_racing[veh1.a], "racing stays off in 4.0..6.99 m/s band");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 0 &&
+          count_call(adapter.call_log, "set_vehicle_is_racing_false") == 0, "no racing calls in hysteresis band");
+    CHECK(adapter.companion_follow_calls == chase_before_hyst, "band keeps TASK_VEHICLE_CHASE unchanged");
+
+    adapter.call_log.clear();
+    adapter.player.speed_mps = 7.0f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.vehicle_racing[veh1.a], "racing turns back on at >= 7.0 m/s");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 1, "racing on called once (no spam)");
+    CHECK(adapter.companion_follow_calls == chase_before_hyst, "racing on does not restart TASK_VEHICLE_CHASE");
+
+    adapter.call_log.clear();
+    adapter.player.speed_mps = 5.5f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.vehicle_racing[veh1.a], "racing stays on in 4.0..6.99 m/s band");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 0 &&
+          count_call(adapter.call_log, "set_vehicle_is_racing_false") == 0, "no racing spam returning to band");
+}
+
+void test_protection_toggles_and_vehicle_catalog() {
+    using namespace convoy;
+
+    // A. Default & independent protection toggles.
+    ConvoyConfig cfg;
+    CHECK(cfg.veh_bulletproof_tires, "Bulletproof Tires defaults ON");
+    CHECK(!cfg.veh_auto_repair, "Auto-Repair defaults OFF");
+    CHECK(!cfg.veh_indestructible, "Indestructible defaults OFF");
+    CHECK(cfg.ped_no_knockoff, "ped_no_knockoff defaults ON");
+
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.speed_mps = 15.0f;
+
+    Diagnostics diag(16, 0.0);
+    cfg.escort_vehicle_count = 1;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.warp_enabled = false;
+    cfg.slots[0].crew_count = 1;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    ConvoyController controller(brain, cfg);
+    double now = 0.0;
+
+    EntityRef veh0{9101, 0x1};
+    adapter.exists[9101] = true;
+    adapter.dead[9101] = false;
+    adapter.locked[9101] = false;
+    adapter.entity_pos[9101] = {0.0f, 80.0f, 0.0f};
+    adapter.nearby_vehicles = {veh0};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "adopt veh0");
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).state == UnitState::Escorting, "veh0 Escorting");
+
+    // Auto-Repair throttled to at most once every 1.5 s.
+    adapter.auto_repair_calls = 0;
+    controller.set_veh_auto_repair(true);
+    for (int i = 0; i < 5; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.auto_repair_calls == 1, "Auto-Repair throttled to once within 1.0 s");
+    now += 1.6;
+    brain.tick(0.2, now);
+    CHECK(adapter.auto_repair_calls == 2, "Auto-Repair fires again after 1.5 s");
+
+    // Indestructible applies once (no repeated call on unrelated sync) and reverts on remove_driver().
+    const int mod_before_ind = adapter.veh_mod_calls;
+    controller.set_veh_indestructible(true);
+    CHECK(adapter.indestructible[veh0.a], "Indestructible applied");
+    const int mod_after_ind = adapter.veh_mod_calls;
+    CHECK(mod_after_ind > mod_before_ind, "Indestructible invokes hygiene once on enable");
+    brain.sync_live_config();
+    CHECK(adapter.veh_mod_calls == mod_after_ind, "Indestructible skips redundant re-apply on sync");
+    CHECK(brain.remove_driver(0, now), "remove_driver slot 0");
+    CHECK(!adapter.indestructible[veh0.a] && adapter.exists[veh0.a], "remove_driver reverts indestructible and keeps car");
+
+    // B. VehicleCatalog retries lazily after empty catalogGet results and parses Kerosene vehicles.txt fallback.
+    VehicleCatalog catalog;
+    int fetch_calls = 0;
+    catalog.set_catalog_fetcher([&]() -> std::string {
+        ++fetch_calls;
+        if (fetch_calls == 1) return "";
+        if (fetch_calls == 2) return "[]";
+        return "[{\"key\":\"0x4A107770FE63D53A\",\"name\":\"Buffalo STX\"}]";
+    });
+    CHECK(catalog.get_display_name(0x4A107770FE63D53Aull) == "Veh 0xFE63D53A", "empty fetch falls back to short hash");
+    CHECK(catalog.get_display_name(0x4A107770FE63D53Aull) == "Veh 0xFE63D53A", "empty JSON retries lazily");
+    CHECK(catalog.get_display_name(0x4A107770FE63D53Aull) == "Buffalo STX", "populated JSON resolves real name");
+    CHECK(catalog.get_display_name(0x4A107770FE63D53Aull) == "Buffalo STX" && fetch_calls == 3,
+          "cached name avoids re-fetching once populated");
+
+    VehicleCatalog txt_catalog;
+    txt_catalog.set_catalog_fetcher([]() -> std::string { return ""; });
+    auto mock_hash = [](const char* name) -> ModelKey {
+        if (std::strcmp(name, "comet7") == 0) return 0xAAAABBBBCCCCDDDDull;
+        return 0;
+    };
+    const int loaded = txt_catalog.parse_kerosene_vehicles_txt(
+        "# comment\nSports|comet7||title=Comet S2\nSuper|emerus|0x1122334455667788|\n",
+        mock_hash);
+    CHECK(loaded == 2, "parse_kerosene_vehicles_txt parses 2 entries");
+    CHECK(txt_catalog.get_display_name(0xAAAABBBBCCCCDDDDull) == "Comet S2", "title= overrides model name");
+    CHECK(txt_catalog.get_display_name(0x1122334455667788ull) == "Emerus", "explicit hex key pretty-prints model name");
+}
+
 } // namespace
 
 int main() {
@@ -1476,6 +1695,8 @@ int main() {
     run_test("expandable_fleet_and_target_preview", test_expandable_fleet_and_target_preview);
     run_test("dismiss_hold_and_follow_distance", test_dismiss_hold_and_follow_distance);
     run_test("dynamic_pack_ordering", test_dynamic_pack_ordering);
+    run_test("wasted_indestructible_and_racing_hysteresis", test_wasted_indestructible_and_racing_hysteresis);
+    run_test("protection_toggles_and_vehicle_catalog", test_protection_toggles_and_vehicle_catalog);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);
