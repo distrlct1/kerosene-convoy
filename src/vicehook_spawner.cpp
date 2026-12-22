@@ -59,6 +59,8 @@ void KEROSENE_CALL spawn_worker_job(void* user) {
         *p->out_a = made[0];
         *p->out_b = made[1];
         InterlockedExchange(p->state, 1);
+    } else if (rc == KEROSENE_LIMIT) {
+        InterlockedExchange(p->state, 3);
     } else {
         InterlockedExchange(p->state, 2);
     }
@@ -147,7 +149,7 @@ SpawnPollStatus ViceHookSpawner::spawn_poll(uint64_t handle, EntityRef& out_enti
         }
         delete p;
         pending_spawns_.erase(it);
-        return SpawnPollStatus::Failed;
+        return (st == 3) ? SpawnPollStatus::LimitReached : SpawnPollStatus::Failed;
     }
     return SpawnPollStatus::Failed;
 }

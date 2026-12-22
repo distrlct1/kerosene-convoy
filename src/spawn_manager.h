@@ -37,6 +37,7 @@ struct SpawnResult {
     SpawnKind kind = SpawnKind::Vehicle;
     bool succeeded = false;
     bool canceled = false;
+    bool limit_reached = false;
     EntityRef entity;
 };
 

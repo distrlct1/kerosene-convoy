@@ -26,6 +26,7 @@ struct ConvoyUnit {
     EntityRef vehicle;
     ModelKey vehicle_model = 0;
     std::string vehicle_label;
+    std::string custom_name;
     std::string driver_label;
     bool vehicle_adopted = false;
     bool veh_indestructible_applied = false;

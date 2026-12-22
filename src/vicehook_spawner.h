@@ -28,7 +28,7 @@ public:
 private:
     struct PendingJobSpawn {
         uint64_t token = 0;
-        volatile long state = 0; // 0 = pending, 1 = ready, 2 = failed
+        volatile long state = 0; // 0 = pending, 1 = ready, 2 = failed, 3 = limit_reached
         volatile long canceled = 0;
         uint64_t entity_a = 0;
         uint64_t entity_b = 0;

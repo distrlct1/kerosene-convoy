@@ -13,6 +13,7 @@ enum class SpawnPollStatus : int {
     Pending = 0,
     Ready = 1,
     Failed = 2,
+    LimitReached = 3,
 };
 
 // Runtime constants pending Phase 1 live tracing on GTA VI v1.0.2.1 (docs/NATIVE_FINDINGS_1021.md).
@@ -81,6 +82,10 @@ public:
     virtual bool is_vehicle_driveable(const EntityRef& veh) = 0;
     virtual bool is_vehicle_locked(const EntityRef& veh) = 0;
     virtual std::string get_vehicle_display_name(const EntityRef& veh, ModelKey key) = 0;
+    // Script thread only: reads/modifies 32-bit ViceHook vehicle part IDs.
+    virtual bool get_vehicle_parts(const EntityRef& veh, std::vector<uint32_t>& out_parts, bool& out_truncated) = 0;
+    virtual bool add_vehicle_part(const EntityRef& veh, uint32_t part_id) = 0;
+    virtual bool remove_vehicle_part(const EntityRef& veh, uint32_t part_id) = 0;
     virtual bool find_safe_ground_near(const Vec3& near_pos, float max_radius_m, Vec3& out_pos, float& out_heading_rad) = 0;
     virtual bool get_aimed_entity(EntityRef& out_target) = 0;
     virtual bool find_closest_vehicle(float max_dist_m, const std::vector<EntityRef>& exclude, EntityRef& out_vehicle) = 0;

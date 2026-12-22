@@ -8,6 +8,7 @@
 #include "driving_trace.h"
 #include "fleet_manager.h"
 #include "native_adapter.h"
+#include "saved_fleet_store.h"
 #include "spawn_manager.h"
 
 #include <cstdint>
@@ -32,6 +33,8 @@ public:
     AdoptResult adopt_closest_vehicle(double now_s, int* out_slot_index = nullptr, std::string* out_vehicle_label = nullptr);
     DriverStatus get_driver_status(int slot_index) const;
     bool remove_driver(int slot_index, double now_s);
+    bool capture_active_fleet(std::vector<SavedCarRecord>& out_cars) const;
+    void spawn_saved_fleet(const SavedFleetSlot& slot, bool replace_existing, double now_s);
     void set_fleet_hold(bool hold);
     void apply_follow_distance();
     bool is_fleet_holding() const noexcept { return fleet_holding_; }

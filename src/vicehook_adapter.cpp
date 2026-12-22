@@ -150,6 +150,42 @@ std::string ViceHookNativeAdapter::get_vehicle_display_name(const EntityRef& /*v
     return catalog_.get_display_name(key);
 }
 
+bool ViceHookNativeAdapter::get_vehicle_parts(const EntityRef& veh, std::vector<uint32_t>& out_parts, bool& out_truncated) {
+    out_parts.clear();
+    out_truncated = false;
+    if (!veh.valid()) return false;
+    const Entity v = to_vh(veh);
+    if (!ENTITY::DOES_ENTITY_EXIST(v)) return false;
+
+    constexpr int kInitialCap = 256;
+    constexpr int kMaxCap = 2048;
+    std::vector<uint32_t> buf(kInitialCap, 0u);
+    int n = getVehicleParts(v, buf.data(), kInitialCap);
+    if (n < 0) return false;
+    if (n > kInitialCap) {
+        const int retry_cap = std::min(n, kMaxCap);
+        buf.assign(static_cast<size_t>(retry_cap), 0u);
+        n = getVehicleParts(v, buf.data(), retry_cap);
+        if (n < 0) return false;
+    }
+    const int buf_cap = static_cast<int>(buf.size());
+    out_truncated = (n > buf_cap);
+    const int keep = std::min(n, buf_cap);
+    buf.resize(static_cast<size_t>(keep));
+    out_parts = std::move(buf);
+    return true;
+}
+
+bool ViceHookNativeAdapter::add_vehicle_part(const EntityRef& veh, uint32_t part_id) {
+    if (!veh.valid() || part_id == 0) return false;
+    return addVehiclePart(to_vh(veh), part_id) != FALSE;
+}
+
+bool ViceHookNativeAdapter::remove_vehicle_part(const EntityRef& veh, uint32_t part_id) {
+    if (!veh.valid() || part_id == 0) return false;
+    return removeVehiclePart(to_vh(veh), part_id) != FALSE;
+}
+
 bool ViceHookNativeAdapter::find_safe_ground_near(const Vec3& near_pos, float max_radius_m, Vec3& out_pos, float& out_heading_rad) {
     Vector3 node_pos = to_vh_vec(near_pos);
     float node_heading = 0.0f;

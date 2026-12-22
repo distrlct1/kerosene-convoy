@@ -11,6 +11,7 @@
 #include "file_io.h"
 #include "native_adapter.h"
 #include "preset_store.h"
+#include "saved_fleet_store.h"
 #include "spawn_manager.h"
 #include "ui_strings.h"
 #include "vehicle_catalog.h"
@@ -82,8 +83,15 @@ public:
         int ticks_left = 1;
         convoy::EntityRef ent;
         bool fail = false;
+        bool limit_reached = false;
     };
     std::map<uint64_t, Pending> pending;
+    int veh_spawn_limit_after = -1; // >=0 triggers LimitReached after N vehicle spawns
+    int veh_spawns_started = 0;
+    std::map<uint64_t, std::vector<uint32_t>> vehicle_parts_by_id;
+    std::vector<uint32_t> added_parts_log;
+    std::vector<uint32_t> removed_parts_log;
+    bool mock_parts_truncated = false;
 
     int deleted_count = 0;
     int escort_calls = 0;
@@ -134,6 +142,26 @@ public:
         return (it == driveable.end()) ? true : it->second;
     }
     bool is_vehicle_locked(const convoy::EntityRef& veh) override { return locked[veh.a]; }
+    bool get_vehicle_parts(const convoy::EntityRef& veh, std::vector<uint32_t>& out_parts, bool& out_truncated) override {
+        out_truncated = mock_parts_truncated;
+        auto it = vehicle_parts_by_id.find(veh.a);
+        out_parts = (it == vehicle_parts_by_id.end()) ? std::vector<uint32_t>{} : it->second;
+        return true;
+    }
+    bool add_vehicle_part(const convoy::EntityRef& veh, uint32_t part_id) override {
+        added_parts_log.push_back(part_id);
+        auto& list = vehicle_parts_by_id[veh.a];
+        if (std::find(list.begin(), list.end(), part_id) == list.end()) {
+            list.push_back(part_id);
+        }
+        return true;
+    }
+    bool remove_vehicle_part(const convoy::EntityRef& veh, uint32_t part_id) override {
+        removed_parts_log.push_back(part_id);
+        auto& list = vehicle_parts_by_id[veh.a];
+        list.erase(std::remove(list.begin(), list.end(), part_id), list.end());
+        return true;
+    }
     std::string get_vehicle_display_name(const convoy::EntityRef& veh, convoy::ModelKey key) override {
         auto it = veh_names.find(veh.a);
         if (it != veh_names.end()) return it->second;
@@ -170,7 +198,9 @@ public:
     uint64_t spawn_vehicle_begin(convoy::ModelKey, const convoy::Vec3& pos, float) override {
         const uint64_t h = next_spawn_h++;
         convoy::EntityRef e{next_ent++, 0xABCD};
-        pending[h] = Pending{2, e, fail_next_spawns};
+        const bool hit_limit = (veh_spawn_limit_after >= 0 && veh_spawns_started >= veh_spawn_limit_after);
+        ++veh_spawns_started;
+        pending[h] = Pending{2, e, fail_next_spawns, hit_limit};
         entity_pos[e.a] = pos;
         return h;
     }
@@ -178,13 +208,17 @@ public:
         ++spawn_ped_calls;
         const uint64_t h = next_spawn_h++;
         convoy::EntityRef e{next_ent++, 0xBEEF};
-        pending[h] = Pending{2, e, fail_next_spawns};
+        pending[h] = Pending{2, e, fail_next_spawns, false};
         entity_pos[e.a] = pos;
         return h;
     }
     convoy::SpawnPollStatus spawn_poll(uint64_t handle, convoy::EntityRef& out) override {
         auto it = pending.find(handle);
         if (it == pending.end()) return convoy::SpawnPollStatus::Failed;
+        if (it->second.limit_reached) {
+            pending.erase(it);
+            return convoy::SpawnPollStatus::LimitReached;
+        }
         if (it->second.fail) {
             pending.erase(it);
             return convoy::SpawnPollStatus::Failed;
@@ -1677,6 +1711,156 @@ void test_protection_toggles_and_vehicle_catalog() {
     CHECK(txt_catalog.get_display_name(0x1122334455667788ull) == "Emerus", "explicit hex key pretty-prints model name");
 }
 
+void test_saved_fleets() {
+    using namespace convoy;
+
+    // 1. INI round-trip (10 slots, 64-bit keys, sanitized nicknames, 32-bit part IDs, last_used_slot).
+    SavedFleetStore store;
+    SavedFleetSlot s0;
+    s0.slot_name = "Boss|Pack\nLine";
+    s0.cars.push_back(SavedCarRecord{0x4A107770FE63D53Aull, "Buffalo STX", "Lead|Car\r\n1", {0x11223344u, 0xAABBCCDDu}});
+    s0.cars.push_back(SavedCarRecord{0x1122334455667788ull, "Comet S2", "", {0x00FF00AAu}});
+    CHECK(store.set_slot(0, s0), "set slot 0");
+    SavedFleetSlot s9;
+    s9.slot_name = "Slot Ten";
+    s9.cars.push_back(SavedCarRecord{0x9988776655443322ull, "Emerus", "Tail", {0xDEAD0001u}});
+    CHECK(store.set_slot(9, s9), "set slot 9");
+    store.set_last_used_slot(9);
+
+    SavedFleetStore parsed;
+    CHECK(parsed.parse_ini(store.serialize_ini()), "parse saved fleets INI");
+    CHECK(parsed.last_used_slot() == 9, "last_used_slot round-trips");
+    CHECK(parsed.slot(0).slot_name == "Boss PackLine", "slot name sanitizes | and newlines");
+    CHECK(parsed.slot(0).cars.size() == 2, "slot 0 car count round-trips");
+    CHECK(parsed.slot(0).cars[0].model_key == 0x4A107770FE63D53Aull, "64-bit model key round-trips");
+    CHECK(parsed.slot(0).cars[0].custom_name == "Lead Car1", "nickname sanitizes | and CRLF");
+    CHECK(parsed.slot(0).cars[0].parts.size() == 2 &&
+          parsed.slot(0).cars[0].parts[0] == 0x11223344u &&
+          parsed.slot(0).cars[0].parts[1] == 0xAABBCCDDu, "32-bit part IDs round-trip");
+    CHECK(parsed.slot(9).cars[0].model_key == 0x9988776655443322ull, "slot 9 model key round-trips");
+
+    // 2. Preview formatter (Name (CarModel) vs CarModel, +N more truncation, <= 512 bytes).
+    CHECK(SavedFleetStore::format_slot_preview(parsed.slot(0)) == "Lead Car1 (Buffalo STX) \xE2\x80\xA2 Comet S2",
+          "preview formats named and unnamed cars");
+    SavedFleetSlot big;
+    for (int i = 0; i < 20; ++i) {
+        big.cars.push_back(SavedCarRecord{static_cast<ModelKey>(i + 1), "VeryLongVehicleModelNameXYZ", "SuperLongNicknameABC", {}});
+    }
+    const std::string big_prev = SavedFleetStore::format_slot_preview(big);
+    CHECK(big_prev.size() <= 512, "preview stays within 512 bytes");
+    CHECK(big_prev.find("more") != std::string::npos, "preview appends +N more on truncation");
+
+    // 3. Controller quick-save, empty-fleet refusal, and all-10-full message.
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.speed_mps = 10.0f;
+
+    Diagnostics diag(32, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 2;
+    cfg.warp_enabled = false;
+    ConvoyBrain brain(adapter, diag, cfg);
+    ConvoyController controller(brain, cfg);
+    std::string last_toast;
+    brain.set_notify_callback([&](const char* msg) { last_toast = msg ? msg : ""; });
+    double now = 0.0;
+
+    CHECK(controller.save_current_fleet() == "No active fleet cars to save.", "empty fleet save refused");
+
+    // Adopt 1 street car (slot 0) and save to first empty slot when last_used_slot is unset.
+    EntityRef street_car{7501, 0x1};
+    adapter.exists[7501] = true;
+    adapter.dead[7501] = false;
+    adapter.locked[7501] = false;
+    adapter.entity_pos[7501] = {0.0f, 80.0f, 0.0f};
+    adapter.veh_names[7501] = "Buffalo STX";
+    adapter.vehicle_parts_by_id[7501] = {0xB0000001u, 0xC0000002u};
+    adapter.nearby_vehicles = {street_car};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "adopt street car");
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(controller.save_current_fleet() == "Saved 1 car to Slot 1", "quick-save picks Slot 1");
+    CHECK(controller.save_current_fleet_to_slot(1, "Mid") == "Saved 1 car to Slot 2", "direct save to Slot 2");
+    CHECK(controller.saved_fleet_slot_view(1).slot_name == "Mid", "direct save sets custom name");
+    CHECK(controller.save_current_fleet_to_slot(1, "") == "Saved 1 car to Slot 2", "empty optional name keeps existing");
+    CHECK(controller.saved_fleet_slot_view(1).slot_name == "Mid", "existing name preserved on empty submit");
+    CHECK(controller.save_current_fleet() == "Saved 1 car to Slot 3", "quick-save picks Slot 3 without overwriting Slot 1 or 2");
+    CHECK(controller.save_current_fleet_to_slot(2, "My|Custom\nName") == "Saved 1 car to Slot 3", "custom name sanitized save");
+    CHECK(controller.saved_fleet_slot_view(2).slot_name == "My CustomName", "sanitized custom name stored");
+    CHECK(controller.rename_saved_car(0, 0, "Boss"), "rename saved car 0");
+    CHECK(controller.saved_fleet_slot_view(0).car_display_labels[0] == "Boss (Buffalo STX)", "slot view shows renamed car");
+
+    // Fill slots 3..9 and verify delete message + all-10-full refusal preserving all slots.
+    for (int i = 3; i < 10; ++i) {
+        CHECK(controller.save_current_fleet_to_slot(i).find("to Slot") != std::string::npos, "fill slot");
+    }
+    CHECK(controller.saved_fleet_slot_view(3).slot_name == "Fleet 4", "empty default name becomes Fleet N");
+    CHECK(controller.save_current_fleet() == "All 10 slots full. Use Save Current Fleet As... to overwrite.",
+          "all 10 slots full message refuses overwrite");
+    CHECK(controller.saved_fleet_slot_view(0).car_display_labels[0] == "Boss (Buffalo STX)", "full refusal preserves Slot 1");
+    CHECK(controller.delete_saved_fleet(9) == "Deleted Slot 10", "delete_saved_fleet returns Deleted Slot N");
+    CHECK(controller.saved_fleet_slot_view(9).empty, "deleted slot is empty");
+    CHECK(controller.save_current_fleet() == "Saved 1 car to Slot 10", "next quick-save fills cleared Slot 10");
+
+    // 4. Replace preserves adopted street car and deletes mod-spawned car, then restores parts + nickname.
+    adapter.removed_parts_log.clear();
+    adapter.added_parts_log.clear();
+    diag.clear();
+    brain.spawn_saved_fleet(SavedFleetSlot{"Boss Pack", {SavedCarRecord{0x4A107770FE63D53Aull, "Buffalo STX", "Boss", {0xB0000001u, 0xC0000002u}}}}, true, now);
+    CHECK(adapter.exists[street_car.a], "Replace keeps adopted street car alive");
+    CHECK(!brain.unit(0).vehicle_adopted, "Replace cleared adopted flag on replaced slot");
+
+    // Advance until vehicle spawns, then seed mismatched stock parts {0xA, 0xB} to test diff restore.
+    for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+    const EntityRef spawned_veh = brain.unit(0).vehicle;
+    CHECK(spawned_veh.valid(), "saved car spawned");
+    CHECK(brain.unit(0).custom_name == "Boss", "spawned unit keeps custom_name");
+    adapter.vehicle_parts_by_id[spawned_veh.a] = {0xA0000001u, 0xB0000001u};
+    // Wait 4 frames for apply + 1 frame for verify log.
+    for (int i = 0; i < 8; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.removed_parts_log.size() == 1 && adapter.removed_parts_log[0] == 0xA0000001u,
+          "part restore removes extra part 0xA only");
+    CHECK(adapter.added_parts_log.size() == 1 && adapter.added_parts_log[0] == 0xC0000002u,
+          "part restore adds missing part 0xC only");
+    bool saw_restore_log = false;
+    for (const auto& entry : diag.recent(16)) {
+        if (entry.message.find("saved=2 removed=1 added=1 matched=2") != std::string::npos) saw_restore_log = true;
+    }
+    CHECK(saw_restore_log, "part restore logs saved=2 removed=1 added=1 matched=2");
+
+    // Re-save preserves custom_name.
+    std::vector<SavedCarRecord> recaptured;
+    CHECK(brain.capture_active_fleet(recaptured) && recaptured.size() == 1 && recaptured[0].custom_name == "Boss",
+          "re-capture preserves custom_name");
+
+    // 5. Merge keeps existing car and reports partial spawn on LimitReached (2/4 cars).
+    last_toast.clear();
+    adapter.veh_spawns_started = 0;
+    adapter.veh_spawn_limit_after = 2;
+    SavedFleetSlot four_cars;
+    four_cars.slot_name = "Four";
+    for (int i = 0; i < 4; ++i) {
+        four_cars.cars.push_back(SavedCarRecord{0x2222ull + i, "Car", "", {}});
+    }
+    brain.spawn_saved_fleet(four_cars, false, now);
+    for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+    adapter.veh_spawn_limit_after = -1;
+    CHECK(adapter.exists[spawned_veh.a], "Merge keeps existing active car alive");
+    CHECK(last_toast.find("Spawned 2/4 cars") != std::string::npos, "partial spawn reports Spawned 2/4 cars");
+    CHECK(brain.active_unit_count() == 3, "Merge leaves original 1 + spawned 2 active");
+
+    // Replace with 1 car deletes mod-spawned car.
+    const int del_before = adapter.deleted_count;
+    brain.spawn_saved_fleet(SavedFleetSlot{"One", {SavedCarRecord{0x3333ull, "Car", "", {}}}}, true, now);
+    CHECK(adapter.deleted_count > del_before && !adapter.exists[spawned_veh.a], "Replace deletes mod-spawned car");
+}
+
 } // namespace
 
 int main() {
@@ -1697,6 +1881,7 @@ int main() {
     run_test("dynamic_pack_ordering", test_dynamic_pack_ordering);
     run_test("wasted_indestructible_and_racing_hysteresis", test_wasted_indestructible_and_racing_hysteresis);
     run_test("protection_toggles_and_vehicle_catalog", test_protection_toggles_and_vehicle_catalog);
+    run_test("saved_fleets", test_saved_fleets);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);

@@ -125,6 +125,21 @@ bool ConvoyBrain::remove_driver(int slot_index, double now_s) {
     });
 }
 
+bool ConvoyBrain::capture_active_fleet(std::vector<SavedCarRecord>& out_cars) const {
+    return fleet_.capture_active_fleet(units_, out_cars);
+}
+
+void ConvoyBrain::spawn_saved_fleet(const SavedFleetSlot& slot, bool replace_existing, double now_s) {
+    fleet_.spawn_saved_fleet(
+        units_, slot, replace_existing, now_s,
+        [this](ConvoyUnit& u, UnitState next, double t) {
+            transition(u, next, t);
+        },
+        [this](int add_count) {
+            return expand_fleet_slots(add_count);
+        });
+}
+
 FormationPreset ConvoyBrain::cycle_formation() {
     const int next = (static_cast<int>(config_.formation_preset) + 1) % static_cast<int>(FormationPreset::Count);
     config_.formation_preset = static_cast<FormationPreset>(next);
@@ -216,6 +231,8 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
             transition(u, next, t);
         });
     });
+
+    fleet_.tick_part_restores();
 
     if (!fleet_.is_deployed()) return;
 

@@ -32,6 +32,9 @@ public:
     bool is_vehicle_driveable(const EntityRef& veh) override;
     bool is_vehicle_locked(const EntityRef& veh) override;
     std::string get_vehicle_display_name(const EntityRef& veh, ModelKey key) override;
+    bool get_vehicle_parts(const EntityRef& veh, std::vector<uint32_t>& out_parts, bool& out_truncated) override;
+    bool add_vehicle_part(const EntityRef& veh, uint32_t part_id) override;
+    bool remove_vehicle_part(const EntityRef& veh, uint32_t part_id) override;
     bool find_safe_ground_near(const Vec3& near_pos, float max_radius_m, Vec3& out_pos, float& out_heading_rad) override;
     bool get_aimed_entity(EntityRef& out_target) override;
     bool find_closest_vehicle(float max_dist_m, const std::vector<EntityRef>& exclude, EntityRef& out_vehicle) override;

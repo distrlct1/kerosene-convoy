@@ -1,15 +1,24 @@
 #include "convoy_controller.h"
 #include "convoy_brain.h"
 #include "preset_store.h"
+#include "saved_fleet_store.h"
+
+#include <cstdio>
 
 namespace convoy {
 
 ConvoyController::ConvoyController(ConvoyBrain& brain, ConvoyConfig& config)
     : brain_(brain)
-    , config_(config) {}
+    , config_(config)
+    , saved_fleets_(std::make_unique<SavedFleetStore>()) {}
+
+ConvoyController::~ConvoyController() = default;
 
 void ConvoyController::set_data_dir(const std::string& data_dir) {
     data_dir_ = data_dir;
+    if (!data_dir_.empty() && saved_fleets_) {
+        saved_fleets_->load_file(data_dir_ + "saved_fleets.ini");
+    }
 }
 
 void ConvoyController::set_hud_visibility_callback(HudVisibilityFn fn) {
@@ -177,6 +186,134 @@ bool ConvoyController::save_active_preset() {
     p.id = "active";
     p.config = config_;
     return save_presets_file(data_dir_ + "convoy_presets.ini", {p});
+}
+
+SavedFleetSlotView ConvoyController::saved_fleet_slot_view(int slot_index) const {
+    SavedFleetSlotView view;
+    view.slot_index = slot_index;
+    if (!saved_fleets_ || slot_index < 0 || slot_index >= kSavedFleetSlotCount) return view;
+    const SavedFleetSlot& sl = saved_fleets_->slot(slot_index);
+    view.slot_name = sl.slot_name;
+    view.car_count = static_cast<int>(sl.cars.size());
+    view.empty = sl.empty();
+    view.preview = SavedFleetStore::format_slot_preview(sl);
+    view.car_display_labels.reserve(sl.cars.size());
+    view.car_custom_names.reserve(sl.cars.size());
+    for (const auto& car : sl.cars) {
+        view.car_display_labels.push_back(SavedFleetStore::format_car_display(car));
+        view.car_custom_names.push_back(car.custom_name);
+    }
+    return view;
+}
+
+int ConvoyController::last_used_saved_fleet_slot() const noexcept {
+    return saved_fleets_ ? saved_fleets_->last_used_slot() : -1;
+}
+
+std::string ConvoyController::save_current_fleet_to_slot(int slot_index, const std::string& optional_name) {
+    if (!saved_fleets_ || slot_index < 0 || slot_index >= kSavedFleetSlotCount) {
+        return "Invalid saved fleet slot.";
+    }
+    std::vector<SavedCarRecord> cars;
+    if (!brain_.capture_active_fleet(cars) || cars.empty()) {
+        return "No active fleet cars to save.";
+    }
+    SavedFleetSlot sl;
+    const std::string clean_name = SavedFleetStore::sanitize_field(optional_name);
+    if (!clean_name.empty()) {
+        sl.slot_name = clean_name;
+    } else {
+        sl.slot_name = saved_fleets_->slot(slot_index).slot_name;
+        if (sl.slot_name.empty()) {
+            char buf[32] = {};
+            std::snprintf(buf, sizeof(buf), "Fleet %d", slot_index + 1);
+            sl.slot_name = buf;
+        }
+    }
+    sl.cars = std::move(cars);
+    saved_fleets_->set_slot(slot_index, std::move(sl));
+    if (!data_dir_.empty()) {
+        saved_fleets_->save_file(data_dir_ + "saved_fleets.ini");
+    }
+    const int count = static_cast<int>(saved_fleets_->slot(slot_index).cars.size());
+    char msg[96] = {};
+    std::snprintf(msg, sizeof(msg), "Saved %d car%s to Slot %d",
+                  count, count == 1 ? "" : "s", slot_index + 1);
+    return std::string(msg);
+}
+
+std::string ConvoyController::save_current_fleet() {
+    if (!saved_fleets_) return "Saved fleets unavailable.";
+    std::vector<SavedCarRecord> probe;
+    if (!brain_.capture_active_fleet(probe) || probe.empty()) {
+        return "No active fleet cars to save.";
+    }
+    const int target_slot = saved_fleets_->first_empty_slot();
+    if (target_slot < 0) {
+        return "All 10 slots full. Use Save Current Fleet As... to overwrite.";
+    }
+    return save_current_fleet_to_slot(target_slot);
+}
+
+std::string ConvoyController::spawn_saved_fleet_replace(int slot_index) {
+    if (!saved_fleets_ || slot_index < 0 || slot_index >= kSavedFleetSlotCount) {
+        return "Invalid saved fleet slot.";
+    }
+    const SavedFleetSlot& sl = saved_fleets_->slot(slot_index);
+    if (sl.empty()) return "Saved fleet slot is empty.";
+    saved_fleets_->set_last_used_slot(slot_index);
+    if (!data_dir_.empty()) {
+        saved_fleets_->save_file(data_dir_ + "saved_fleets.ini");
+    }
+    brain_.spawn_saved_fleet(sl, true, 0.0);
+    return {};
+}
+
+std::string ConvoyController::spawn_saved_fleet_merge(int slot_index) {
+    if (!saved_fleets_ || slot_index < 0 || slot_index >= kSavedFleetSlotCount) {
+        return "Invalid saved fleet slot.";
+    }
+    const SavedFleetSlot& sl = saved_fleets_->slot(slot_index);
+    if (sl.empty()) return "Saved fleet slot is empty.";
+    saved_fleets_->set_last_used_slot(slot_index);
+    if (!data_dir_.empty()) {
+        saved_fleets_->save_file(data_dir_ + "saved_fleets.ini");
+    }
+    brain_.spawn_saved_fleet(sl, false, 0.0);
+    return {};
+}
+
+bool ConvoyController::rename_saved_fleet(int slot_index, const std::string& name) {
+    if (!saved_fleets_ || !saved_fleets_->rename_slot(slot_index, name)) return false;
+    if (!data_dir_.empty()) {
+        saved_fleets_->save_file(data_dir_ + "saved_fleets.ini");
+    }
+    return true;
+}
+
+bool ConvoyController::rename_saved_car(int slot_index, int car_index, const std::string& name) {
+    if (!saved_fleets_ || !saved_fleets_->rename_car(slot_index, car_index, name)) return false;
+    if (!data_dir_.empty()) {
+        saved_fleets_->save_file(data_dir_ + "saved_fleets.ini");
+    }
+    return true;
+}
+
+std::string ConvoyController::delete_saved_fleet(int slot_index) {
+    if (!saved_fleets_ || slot_index < 0 || slot_index >= kSavedFleetSlotCount) {
+        return "Invalid saved fleet slot.";
+    }
+    char msg[64] = {};
+    if (saved_fleets_->slot(slot_index).empty()) {
+        std::snprintf(msg, sizeof(msg), "Slot %d is already empty.", slot_index + 1);
+        return std::string(msg);
+    }
+    saved_fleets_->clear_slot(slot_index);
+    if (!data_dir_.empty()) {
+        saved_fleets_->save_file(data_dir_ + "saved_fleets.ini");
+    }
+    std::snprintf(msg, sizeof(msg), "Deleted Slot %d", slot_index + 1);
+    return std::string(msg);
 }
 
 void ConvoyController::set_escort_vehicle_count(int count) { config_.escort_vehicle_count = count; }
