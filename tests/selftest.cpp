@@ -1351,6 +1351,113 @@ void test_dismiss_hold_and_follow_distance() {
     CHECK(da2_race_off >= 0 && da2_del >= 0 && da2_race_off < da2_del, "dismiss_all reverts racing before delete");
 }
 
+void test_dynamic_pack_ordering() {
+    using namespace convoy;
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.heading_rad = 0.0f; // North (+Y)
+    adapter.player.speed_mps = 15.0f;
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 2;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.warp_enabled = false;
+    cfg.slots[0].crew_count = 1;
+    cfg.slots[1].crew_count = 1;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    double now = 0.0;
+
+    // Adopt veh0 at y=60 (slot 0) and veh1 at y=80 (slot 1).
+    EntityRef veh0{8001, 0x1};
+    EntityRef veh1{8002, 0x1};
+    adapter.exists[8001] = true;
+    adapter.dead[8001] = false;
+    adapter.locked[8001] = false;
+    adapter.entity_pos[8001] = {0.0f, 60.0f, 0.0f};
+    adapter.nearby_vehicles = {veh0};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "adopt veh0 into slot 0");
+
+    adapter.exists[8002] = true;
+    adapter.dead[8002] = false;
+    adapter.locked[8002] = false;
+    adapter.entity_pos[8002] = {0.0f, 80.0f, 0.0f};
+    adapter.nearby_vehicles = {veh1};
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 1, "adopt veh1 into slot 1");
+
+    for (int i = 0; i < 30; ++i) {
+        now += 0.2;
+        brain.tick(0.2, now);
+    }
+    CHECK(brain.unit(0).state == UnitState::Escorting && brain.unit(1).state == UnitState::Escorting, "both units Escorting");
+    const EntityRef drv0 = brain.unit(0).crew[0];
+    const EntityRef drv1 = brain.unit(1).crew[0];
+
+    // 1. Initial rank order: slot 1 (y=80) ahead of slot 0 (y=60).
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 1 && brain.pack_order()[1] == 0,
+          "initial pack_order ranks closer-ahead slot 1 first");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv1.a] == adapter.player.ped, "slot 1 chases player ped");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == drv1, "slot 0 chases slot 1 driver ped");
+
+    // 2. Hysteresis — lead margin (< 6.0 m): veh0 at y=85 vs veh1 at y=80 blocks swap.
+    const int chase_before_margin = adapter.companion_follow_calls;
+    adapter.entity_pos[veh0.a] = {0.0f, 85.0f, 0.0f};
+    now += 2.0;
+    for (int i = 0; i < 2; ++i) { now += 0.1; brain.tick(0.1, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 1 && brain.pack_order()[1] == 0,
+          "lead margin under 6.0 m blocks pack swap");
+    CHECK(adapter.companion_follow_calls == chase_before_margin, "margin block avoids re-dispatch");
+
+    // 3. Low-speed freeze (< 5.0 m/s): veh0 at y=90 (10 m ahead) blocked while player speed is 4.0 m/s.
+    adapter.player.speed_mps = 4.0f;
+    adapter.entity_pos[veh0.a] = {0.0f, 90.0f, 0.0f};
+    now += 2.0;
+    for (int i = 0; i < 2; ++i) { now += 0.1; brain.tick(0.1, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 1 && brain.pack_order()[1] == 0,
+          "player speed under 5.0 m/s freezes pack order");
+    CHECK(adapter.companion_follow_calls == chase_before_margin, "low-speed freeze avoids re-dispatch");
+
+    // 4. Pass-and-swap order (> 6.0 m lead, >= 1.5 s cooldown, >= 5.0 m/s).
+    adapter.player.speed_mps = 15.0f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 0 && brain.pack_order()[1] == 1,
+          "pass-and-swap promotes slot 0 ahead of slot 1");
+    CHECK(adapter.companion_follow_calls > chase_before_margin, "swap re-dispatches TASK_VEHICLE_CHASE");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == adapter.player.ped, "slot 0 now chases player ped");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv1.a] == drv0, "slot 1 now chases slot 0 driver ped");
+
+    // 5. Hysteresis — cooldown (< 1.5 s) blocks immediate reverse swap, then allows swap after 1.5 s.
+    adapter.entity_pos[veh1.a] = {0.0f, 98.0f, 0.0f};
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 0 && brain.pack_order()[1] == 1,
+          "cooldown under 1.5 s blocks immediate swap");
+    now += 1.6;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 1 && brain.pack_order()[1] == 0,
+          "swap succeeds after 1.5 s cooldown elapses");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv1.a] == adapter.player.ped, "slot 1 chases player ped again");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == drv1, "slot 0 chases slot 1 driver ped again");
+
+    // 6. Clean dropout fallback: removing pack_order_[0] (slot 1) immediately relinks slot 0 to player.ped.
+    CHECK(brain.remove_driver(1, now), "remove front escort slot 1 succeeds");
+    CHECK(brain.pack_order().size() == 1 && brain.pack_order()[0] == 0, "dropout prunes slot 1 immediately");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == adapter.player.ped,
+          "slot 0 immediately relinks to player ped without cooldown");
+
+    // 7. Reset hygiene clears pack_order_ and last_pack_swap_s_.
+    brain.reset_all(now);
+    CHECK(brain.pack_order().empty(), "reset_all clears pack_order_");
+    CHECK(brain.last_pack_swap_s() < 0.0, "reset_all resets last_pack_swap_s_");
+}
+
 } // namespace
 
 int main() {
@@ -1368,6 +1475,7 @@ int main() {
     run_test("ui_controller_isolation", test_ui_controller_isolation);
     run_test("expandable_fleet_and_target_preview", test_expandable_fleet_and_target_preview);
     run_test("dismiss_hold_and_follow_distance", test_dismiss_hold_and_follow_distance);
+    run_test("dynamic_pack_ordering", test_dynamic_pack_ordering);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);

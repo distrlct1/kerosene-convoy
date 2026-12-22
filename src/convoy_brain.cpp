@@ -45,6 +45,7 @@ void ConvoyBrain::deploy_all(double now_s) {
 }
 
 void ConvoyBrain::dismiss_all(double now_s) {
+    driving_.clear_pack_order();
     combat_.clear_marked_target();
     fleet_.dismiss_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
         transition(u, next, t);
@@ -53,6 +54,7 @@ void ConvoyBrain::dismiss_all(double now_s) {
 
 void ConvoyBrain::reset_all(double now_s) {
     fleet_holding_ = false;
+    driving_.clear_pack_order();
     combat_.clear_marked_target();
     fleet_.reset_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
         transition(u, next, t);
@@ -201,6 +203,8 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
 
     const PlayerSnapshot player = adapter_.query_player();
     if (!player.valid || !player.alive) return;
+
+    driving_.update_pack_order(player, units_, now_s);
 
     // 2. Round-robin tick one active unit per frame to stay well inside 5 ms Kerosene callback budget
     const int cap = static_cast<int>(units_.size());

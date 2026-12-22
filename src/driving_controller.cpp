@@ -1,6 +1,7 @@
 #include "driving_controller.h"
 #include "convoy_math.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace convoy {
@@ -10,6 +11,9 @@ constexpr double kSpeedUpdateIntervalS   = 0.75; // Safe interval for minor crui
 constexpr float  kSpeedImmediateDeltaMps = 2.0f; // Update speed immediately on large delta
 constexpr float  kSpeedMinorDeltaMps     = 0.25f;
 constexpr float  kStuckDispThresholdM    = 1.5f;
+constexpr float  kPackSwapMinSpeedMps    = 5.0f;
+constexpr float  kPackSwapLeadMarginM    = 6.0f;
+constexpr double kPackSwapCooldownS      = 1.5;
 
 } // namespace
 
@@ -28,6 +32,85 @@ void DrivingController::reset_drive_tracking(ConvoyUnit& u, double now_s) noexce
     u.last_sent_speed_mps = -1.0f;
     u.last_speed_update_s = now_s - 10.0;
     u.driver_profile_dirty = true;
+}
+
+void DrivingController::clear_pack_order() noexcept {
+    pack_order_.clear();
+    last_pack_swap_s_ = -10.0;
+}
+
+void DrivingController::update_pack_order(
+    const PlayerSnapshot& player,
+    const std::vector<ConvoyUnit>& units,
+    double now_s) {
+
+    if (!player.valid || !player.alive || !player.in_vehicle || !player.vehicle.valid()) {
+        return;
+    }
+
+    const int cap = static_cast<int>(units.size());
+    auto is_eligible = [&](int idx) -> bool {
+        if (idx < 0 || idx >= cap) return false;
+        const ConvoyUnit& u = units[idx];
+        if (u.state != UnitState::Escorting || u.is_holding_stay) return false;
+        return u.vehicle.valid() && adapter_.entity_exists(u.vehicle) && !adapter_.entity_is_dead(u.vehicle) &&
+               u.crew[0].valid() && adapter_.entity_exists(u.crew[0]) && !adapter_.entity_is_dead(u.crew[0]);
+    };
+
+    const float fwd_x = -std::sin(player.heading_rad);
+    const float fwd_y = std::cos(player.heading_rad);
+    auto proj_of = [&](int idx) -> float {
+        const Vec3 p = adapter_.get_entity_coords(units[idx].vehicle);
+        return (p.x - player.position.x) * fwd_x + (p.y - player.position.y) * fwd_y;
+    };
+
+    // Prune inactive, dead, or holding slots immediately (no cooldown).
+    pack_order_.erase(
+        std::remove_if(pack_order_.begin(), pack_order_.end(), [&](int slot) {
+            return !is_eligible(slot);
+        }),
+        pack_order_.end());
+
+    // Insert newly active slots sorted by projection along the player forward axis.
+    std::vector<int> newly_active;
+    for (int i = 0; i < cap; ++i) {
+        if (!is_eligible(i)) continue;
+        if (std::find(pack_order_.begin(), pack_order_.end(), i) == pack_order_.end()) {
+            newly_active.push_back(i);
+        }
+    }
+    if (!newly_active.empty()) {
+        std::sort(newly_active.begin(), newly_active.end(), [&](int a, int b) {
+            const float pa = proj_of(a);
+            const float pb = proj_of(b);
+            if (pa != pb) return pa > pb;
+            return a < b;
+        });
+        for (int new_slot : newly_active) {
+            const float new_proj = proj_of(new_slot);
+            auto pos = pack_order_.end();
+            for (auto it = pack_order_.begin(); it != pack_order_.end(); ++it) {
+                if (new_proj > proj_of(*it)) {
+                    pos = it;
+                    break;
+                }
+            }
+            pack_order_.insert(pos, new_slot);
+        }
+    }
+
+    // Swap adjacent slots only when player moves fast enough, cooldown elapsed, and lead margin holds.
+    if (player.speed_mps >= kPackSwapMinSpeedMps &&
+        (now_s - last_pack_swap_s_) >= kPackSwapCooldownS &&
+        pack_order_.size() >= 2) {
+        for (size_t k = 1; k < pack_order_.size(); ++k) {
+            if (proj_of(pack_order_[k]) > proj_of(pack_order_[k - 1]) + kPackSwapLeadMarginM) {
+                std::swap(pack_order_[k - 1], pack_order_[k]);
+                last_pack_swap_s_ = now_s;
+                break;
+            }
+        }
+    }
 }
 
 uint32_t DrivingController::resolve_driving_style() const noexcept {
@@ -101,13 +184,18 @@ EntityRef DrivingController::resolve_follow_target_ped(
     const PlayerSnapshot& player,
     const std::vector<ConvoyUnit>& units) const {
 
-    if (slot_index > 0) {
-        for (int j = slot_index - 1; j >= 0; --j) {
-            const ConvoyUnit& lead = units[j];
-            if (lead.state == UnitState::Unspawned || lead.state == UnitState::Dismissed ||
-                lead.state == UnitState::Faulted || lead.state == UnitState::Spawning) {
-                continue;
-            }
+    const int cap = static_cast<int>(units.size());
+    auto it = std::find(pack_order_.begin(), pack_order_.end(), slot_index);
+    if (it != pack_order_.end()) {
+        const size_t rank = static_cast<size_t>(it - pack_order_.begin());
+        if (rank == 0) {
+            return player.ped;
+        }
+        for (size_t j = rank; j > 0; --j) {
+            const int lead_idx = pack_order_[j - 1];
+            if (lead_idx < 0 || lead_idx >= cap) continue;
+            const ConvoyUnit& lead = units[lead_idx];
+            if (lead.state != UnitState::Escorting || lead.is_holding_stay) continue;
             if (lead.vehicle.valid() && adapter_.entity_exists(lead.vehicle) && !adapter_.entity_is_dead(lead.vehicle) &&
                 lead.crew[0].valid() && adapter_.entity_exists(lead.crew[0]) && !adapter_.entity_is_dead(lead.crew[0])) {
                 return lead.crew[0];
@@ -285,11 +373,17 @@ void DrivingController::relink_downstream_slots(
     std::vector<ConvoyUnit>& units,
     double now_s) {
 
+    pack_order_.erase(
+        std::remove(pack_order_.begin(), pack_order_.end(), removed_slot),
+        pack_order_.end());
+
     const PlayerSnapshot player = adapter_.query_player();
     if (!player.valid || !player.alive) return;
     const int cap = static_cast<int>(units.size());
-    for (int i = removed_slot + 1; i < cap; ++i) {
-        if (units[i].state == UnitState::Escorting && units[i].crew[0].valid() && units[i].vehicle.valid()) {
+    for (int i = 0; i < cap; ++i) {
+        if (i == removed_slot) continue;
+        if (units[i].state == UnitState::Escorting && !units[i].is_holding_stay &&
+            units[i].crew[0].valid() && units[i].vehicle.valid()) {
             refresh_vehicle_escort(units[i], player, units, now_s);
         }
     }

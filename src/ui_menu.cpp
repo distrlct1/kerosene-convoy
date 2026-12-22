@@ -8,15 +8,7 @@ namespace convoy {
 namespace {
 
 constexpr const char* kFleetOrders[] = {"Follow Me", "Hold Position"};
-constexpr const char* kFollowDistances[] = {"Close", "Medium", "Far"};
-constexpr float kFollowDistanceValues[] = {1.0f, 12.0f, 22.0f};
 constexpr const char* kDriveStyles[] = {"Normal", "Tactical", "Fast"};
-
-int follow_distance_index(float dist_m) {
-    if (dist_m <= 6.5f) return 0;
-    if (dist_m <= 17.0f) return 1;
-    return 2;
-}
 
 DriveStylePreset drive_style_from_index(int idx) {
     switch (idx) {
@@ -224,15 +216,6 @@ void UiMenu::build(const KeroseneApiV1* api) {
             self->last_fleet_order_idx_ = v;
             self->controller_.set_fleet_hold(v == 1);
         }, this);
-
-    keep(api->add_list(c, root, "Follow Distance",
-        "How closely escort cars follow you.",
-        kFollowDistances, 3, follow_distance_index(cfg.min_distance_m),
-        [](void* u, int32_t v) {
-            if (v >= 0 && v < 3) {
-                static_cast<UiMenu*>(u)->controller_.set_min_distance_m(kFollowDistanceValues[v]);
-            }
-        }, this));
 
     fleet_link_ = api->add_link(c, root, "Manage Fleet",
         "View slots, remove drivers, or add 5 more slots.", fleet_page_);

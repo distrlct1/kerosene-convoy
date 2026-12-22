@@ -68,6 +68,8 @@ public:
     bool is_deployed() const noexcept { return fleet_.is_deployed(); }
     int active_unit_count() const noexcept;
     int active_guard_count() const noexcept;
+    const std::vector<int>& pack_order() const noexcept { return driving_.pack_order(); }
+    double last_pack_swap_s() const noexcept { return driving_.last_pack_swap_s(); }
 
     uint64_t spawn_canceled_cleanups() const noexcept { return spawner_.canceled_cleanup_count(); }
 

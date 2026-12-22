@@ -1,20 +1,20 @@
 # Active Context
 
-**Version:** v0.0.1 (uncommitted changes atop `095ccc4`)
+**Version:** v0.0.1 (branch `feat/dynamic-pack-ordering` atop `7af1b74`)
 **Date:** 2026-12-22
 
 ## Current Focus
-Fixed Bugs 1, 2, and 3 (clean Dismiss All / Remove Driver / Hold task clearing, `fleet_holding_` reset, post-dismiss diagnostic log, and Follow Distance wired to Clip A).
+Implemented Dynamic Pack Ordering with hysteresis in `DrivingController` and removed the dead `Follow Distance` menu item from `ui_menu.cpp`.
 
 ## Active Files
-- `src/native_adapter.h`, `src/vicehook_adapter.{h,cpp}`: Added `clear_vehicle_tasks` (`_CLEAR_VEHICLE_TASKS`) and `set_chase_ideal_pursuit_distance` (`SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE`).
-- `src/driving_controller.{h,cpp}`: `stop_companion_chase` clears ped/vehicle tasks, reverts racing flag, and resets tracking; `update_companion_chase_distance` updates active Clip A drivers live.
-- `src/fleet_manager.cpp`, `src/convoy_brain.{h,cpp}`, `src/convoy_controller.cpp`: Called `stop_companion_chase` before delete and on Hold; reset `fleet_holding_` in `reset_all()`; added post-dismiss log line (`ViceHook.log`).
-- `src/convoy_types.h`, `src/preset_store.cpp`, `src/ui_menu.cpp`, `tests/selftest.cpp`: Removed `chase_ideal_distance_m`, set `Close=1.0f`, added `dismiss_hold_and_follow_distance` test (14/14).
+- `src/driving_controller.{h,cpp}`: Added `pack_order_`, `last_pack_swap_s_`, `clear_pack_order()`, `update_pack_order()`, rank-based `resolve_follow_target_ped()`, and full-fleet `relink_downstream_slots()`.
+- `src/convoy_brain.{h,cpp}`: Called `update_pack_order()` once per tick before round-robin unit tick; cleared `pack_order_` on `dismiss_all()` and `reset_all()`.
+- `src/ui_menu.cpp`: Deleted `kFollowDistances`, `kFollowDistanceValues`, `follow_distance_index()`, and the `Follow Distance` list item.
+- `tests/selftest.cpp`: Added `dynamic_pack_ordering` test (15/15).
 
 ## Open Notes / Blockers
-- `BRING_VEHICLE_TO_HALT` deferred (`p1..p4` unconfirmed in ViceHook/Kerosene SDKs).
-- Clip A spacing under `0x00051B7B` remains `UNCONFIRMED` until live tested.
+- Keep `min_distance_m` in `ConvoyConfig`, `preset_store.cpp`, and fallback Escort/Follow paths for INI compatibility.
+- Do not commit or push until user reviews.
 
 ## Next Atomic Step
-Run in-game test: verify Dismiss All / Remove Driver / Hold stop the car cleanly, check `ViceHook.log` for the `Post-dismiss slot` line, and check Follow Distance spacing.
+Run in-game highway test on `feat/dynamic-pack-ordering` to verify pass-and-swap pack chaining without braking thrash.
