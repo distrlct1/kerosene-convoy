@@ -1,25 +1,35 @@
 // Offline selftest verifying math, config INI parsing, catalog caps,
 // async spawn generation_id cancellation, and the 14-state convoy FSM.
 
-#include "config_store.h"
+#include "catalog_loader.h"
 #include "convoy_brain.h"
+#include "convoy_controller.h"
 #include "convoy_math.h"
 #include "convoy_types.h"
 #include "diagnostics.h"
+#include "driving_trace.h"
+#include "file_io.h"
 #include "native_adapter.h"
+#include "preset_store.h"
 #include "spawn_manager.h"
+#include "ui_strings.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 
 int g_failures = 0;
+int g_tests_run = 0;
+int g_tests_passed = 0;
+std::vector<std::string> g_failed_tests;
 
 #define CHECK(cond, msg)                                                                   \
     do {                                                                                   \
@@ -28,6 +38,17 @@ int g_failures = 0;
             ++g_failures;                                                                  \
         }                                                                                  \
     } while (0)
+
+void run_test(const char* name, void (*fn)()) {
+    const int before = g_failures;
+    ++g_tests_run;
+    fn();
+    if (g_failures == before) {
+        ++g_tests_passed;
+    } else {
+        g_failed_tests.emplace_back(name);
+    }
+}
 
 bool near(float a, float b, float eps = 1e-3f) {
     return std::fabs(a - b) <= eps;
@@ -39,6 +60,7 @@ public:
     convoy::Phase1Constants consts;
     std::vector<convoy::EntityRef> threats;
     convoy::EntityRef aimed;
+    std::vector<convoy::EntityRef> nearby_vehicles;
     convoy::EntityRef story_lead;
     std::map<uint64_t, convoy::EntityRef> entity_veh;
     std::map<uint64_t, convoy::Vec3> entity_pos;
@@ -46,6 +68,11 @@ public:
     std::map<uint64_t, bool> dead;
     std::map<uint64_t, float> top_speed_mod;
     std::map<uint64_t, bool> indestructible;
+    std::map<uint64_t, bool> locked;
+    std::map<uint64_t, std::string> veh_names;
+    std::vector<uint64_t> deleted_entities;
+    int veh_mod_calls = 0;
+    int spawn_ped_calls = 0;
 
     uint64_t next_ent = 100;
     uint64_t next_spawn_h = 1;
@@ -58,7 +85,15 @@ public:
 
     int deleted_count = 0;
     int escort_calls = 0;
+    int companion_follow_calls = 0;
+    int waypoint_drive_calls = 0;
+    int clear_tasks_calls = 0;
     int follow_veh_calls = 0;
+    int drive_to_coord_calls = 0;
+    int cruise_speed_calls = 0;
+    int max_cruise_speed_calls = 0;
+    int ability_calls = 0;
+    int aggressiveness_calls = 0;
     int follow_ped_calls = 0;
     int reverse_nudges = 0;
     int warp_calls = 0;
@@ -66,8 +101,18 @@ public:
     int driveby_calls = 0;
     int revert_calls = 0;
     int auto_repair_calls = 0;
+    int add_blip_calls = 0;
+    int remove_blip_calls = 0;
     float last_follow_ped_speed = 0.0f;
     bool fail_next_spawns = false;
+    std::map<uint64_t, convoy::EntityRef> last_escort_target_by_driver;
+    std::map<uint64_t, convoy::EntityRef> last_follow_target_ped_by_driver;
+    std::map<uint64_t, uint32_t> last_chase_flags_by_driver;
+    std::map<uint64_t, bool> vehicle_racing;
+    uint32_t last_waypoint_style = 0;
+    int last_waypoint_pace = 0;
+    std::map<uint64_t, int> script_task_status_map;
+    std::vector<std::string> call_log;
 
     convoy::PlayerSnapshot query_player() override { return player; }
     bool entity_exists(const convoy::EntityRef& e) override { return e.valid() && exists[e.a]; }
@@ -80,8 +125,36 @@ public:
     convoy::EntityRef get_ped_in_seat(const convoy::EntityRef&, int) override { return {}; }
     bool is_vehicle_seat_free(const convoy::EntityRef&, int) override { return true; }
     bool is_vehicle_driveable(const convoy::EntityRef&) override { return true; }
+    bool is_vehicle_locked(const convoy::EntityRef& veh) override { return locked[veh.a]; }
+    std::string get_vehicle_display_name(const convoy::EntityRef& veh, convoy::ModelKey key) override {
+        auto it = veh_names.find(veh.a);
+        if (it != veh_names.end()) return it->second;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "Veh 0x%08X", static_cast<unsigned int>(key & 0xFFFFFFFFull));
+        return std::string(buf);
+    }
     bool find_safe_ground_near(const convoy::Vec3& p, float, convoy::Vec3& out, float& h) override { out = p; h = 0.0f; return true; }
     bool get_aimed_entity(convoy::EntityRef& out) override { if (!aimed.valid()) return false; out = aimed; return true; }
+    bool find_closest_vehicle(float max_dist_m, const std::vector<convoy::EntityRef>& exclude, convoy::EntityRef& out) override {
+        float best_d = max_dist_m;
+        convoy::EntityRef best{};
+        for (const auto& v : nearby_vehicles) {
+            if (!v.valid() || !exists[v.a] || dead[v.a]) continue;
+            bool skip = false;
+            for (const auto& ex : exclude) {
+                if (ex == v) { skip = true; break; }
+            }
+            if (skip) continue;
+            const float d = convoy::distance_3d(entity_pos[v.a], player.position);
+            if (d <= best_d) {
+                best_d = d;
+                best = v;
+            }
+        }
+        if (!best.valid()) return false;
+        out = best;
+        return true;
+    }
     bool is_story_lead(const convoy::EntityRef& ped) override { return ped == story_lead || ped == player.ped; }
     bool is_protected_npc(const convoy::EntityRef&) override { return false; }
     std::vector<convoy::EntityRef> find_hostile_threats(const convoy::Vec3&, float) override { return threats; }
@@ -94,6 +167,7 @@ public:
         return h;
     }
     uint64_t spawn_ped_begin(convoy::ModelKey, const convoy::Vec3& pos, float) override {
+        ++spawn_ped_calls;
         const uint64_t h = next_spawn_h++;
         convoy::EntityRef e{next_ent++, 0xBEEF};
         pending[h] = Pending{2, e, fail_next_spawns};
@@ -116,6 +190,7 @@ public:
     void spawn_cancel(uint64_t handle) override { pending.erase(handle); }
     void delete_entity(const convoy::EntityRef& e) override {
         ++deleted_count;
+        deleted_entities.push_back(e.a);
         exists[e.a] = false;
     }
     convoy::ModelKey resolve_model_key(const char*) override { return 0x6B13B6B43F959856ull; }
@@ -135,12 +210,34 @@ public:
     void task_warp_into_vehicle(const convoy::EntityRef& ped, const convoy::EntityRef& veh, int) override {
         entity_veh[ped.a] = veh;
     }
-    void task_vehicle_escort(const convoy::EntityRef&, const convoy::EntityRef&, const convoy::EntityRef&,
-                             int, float, uint32_t, float) override { ++escort_calls; }
+    void task_vehicle_escort(const convoy::EntityRef& driver, const convoy::EntityRef&, const convoy::EntityRef& target_veh,
+                             int, float, uint32_t, float) override {
+        ++escort_calls;
+        last_escort_target_by_driver[driver.a] = target_veh;
+        call_log.emplace_back("task_vehicle_escort");
+    }
     void task_vehicle_follow(const convoy::EntityRef&, const convoy::EntityRef&, const convoy::EntityRef&,
                              float, uint32_t, int) override { ++follow_veh_calls; }
     void task_vehicle_drive_to_coord(const convoy::EntityRef&, const convoy::EntityRef&, const convoy::Vec3&,
-                                     float, uint32_t, float) override {}
+                                     float, uint32_t, float) override {
+        ++drive_to_coord_calls;
+        call_log.emplace_back("task_vehicle_drive_to_coord");
+    }
+    void task_vehicle_companion_follow(const convoy::EntityRef& driver, const convoy::EntityRef& veh, const convoy::EntityRef& target_ped,
+                                       uint32_t chase_flags, float) override {
+        ++companion_follow_calls;
+        last_follow_target_ped_by_driver[driver.a] = target_ped;
+        last_chase_flags_by_driver[driver.a] = chase_flags;
+        vehicle_racing[veh.a] = true;
+        call_log.emplace_back("task_vehicle_companion_follow");
+    }
+    void task_vehicle_drive_waypoint(const convoy::EntityRef&, int pace_mode, const convoy::Vec3&,
+                                     float, uint32_t driving_style) override {
+        ++waypoint_drive_calls;
+        last_waypoint_pace = pace_mode;
+        last_waypoint_style = driving_style;
+        call_log.emplace_back("task_vehicle_drive_waypoint");
+    }
     void task_vehicle_chase(const convoy::EntityRef&, const convoy::EntityRef&) override {}
     void task_vehicle_reverse_nudge(const convoy::EntityRef&, const convoy::EntityRef&) override { ++reverse_nudges; }
     void task_follow_ped_offset(const convoy::EntityRef&, const convoy::EntityRef&, const convoy::Vec3&,
@@ -149,11 +246,22 @@ public:
         last_follow_ped_speed = move_speed;
     }
     void task_guard_position(const convoy::EntityRef&, float, float) override {}
-    void clear_ped_tasks(const convoy::EntityRef&) override {}
+    void clear_ped_tasks(const convoy::EntityRef&) override { ++clear_tasks_calls; }
 
-    void set_drive_cruise_speed(const convoy::EntityRef&, float) override {}
-    void set_driver_ability(const convoy::EntityRef&, float) override {}
-    void set_driver_aggressiveness(const convoy::EntityRef&, float) override {}
+    void set_drive_cruise_speed(const convoy::EntityRef&, float) override {
+        ++cruise_speed_calls;
+        call_log.emplace_back("set_drive_cruise_speed");
+    }
+    void set_drive_task_max_cruise_speed(const convoy::EntityRef&, float) override {
+        ++max_cruise_speed_calls;
+        call_log.emplace_back("set_drive_task_max_cruise_speed");
+    }
+    int get_script_task_status(const convoy::EntityRef& ped, uint32_t) override {
+        auto it = script_task_status_map.find(ped.a);
+        return (it != script_task_status_map.end()) ? it->second : 1;
+    }
+    void set_driver_ability(const convoy::EntityRef&, float) override { ++ability_calls; }
+    void set_driver_aggressiveness(const convoy::EntityRef&, float) override { ++aggressiveness_calls; }
     void set_vehicle_limit_speed_inactive(const convoy::EntityRef&, bool) override {}
     void set_vehicle_lights(const convoy::EntityRef&, convoy::LightsMode) override {}
     void set_vehicle_siren(const convoy::EntityRef&, bool, bool) override {}
@@ -170,17 +278,19 @@ public:
     void set_ped_godmode(const convoy::EntityRef&, bool) override {}
     void set_ped_health_mult(const convoy::EntityRef&, float) override {}
     void set_ped_no_knockoff(const convoy::EntityRef&, bool) override {}
-    void set_vehicle_indestructible(const convoy::EntityRef& veh, bool on) override { indestructible[veh.a] = on; }
+    void set_vehicle_indestructible(const convoy::EntityRef& veh, bool on) override { ++veh_mod_calls; indestructible[veh.a] = on; }
     void auto_repair_if_damaged(const convoy::EntityRef&) override { ++auto_repair_calls; }
-    void set_vehicle_top_speed_modifier(const convoy::EntityRef& veh, float m) override { top_speed_mod[veh.a] = m; }
+    void set_vehicle_top_speed_modifier(const convoy::EntityRef& veh, float m) override { ++veh_mod_calls; top_speed_mod[veh.a] = m; }
+    void set_vehicle_is_racing(const convoy::EntityRef& veh, bool racing) override { vehicle_racing[veh.a] = racing; }
     void revert_all_hygiene() override {
         ++revert_calls;
         for (auto& kv : top_speed_mod) kv.second = 1.0f;
         for (auto& kv : indestructible) kv.second = false;
+        for (auto& kv : vehicle_racing) kv.second = false;
     }
 
-    int add_entity_blip(const convoy::EntityRef&, uint32_t) override { return 1; }
-    void remove_blip(int) override {}
+    int add_entity_blip(const convoy::EntityRef&, uint32_t) override { ++add_blip_calls; return add_blip_calls; }
+    void remove_blip(int) override { ++remove_blip_calls; }
     void play_radio_cue(const convoy::Vec3&, float) override {}
     convoy::Phase1Constants& constants() noexcept override { return consts; }
 };
@@ -321,12 +431,13 @@ void test_fsm_lifecycle_and_hygiene() {
         brain.tick(0.25, now);
     }
     CHECK(brain.unit(0).state == convoy::UnitState::Escorting, "reaches Escorting");
-    CHECK(adapter.escort_calls > 0, "issued TASK_VEHICLE_ESCORT");
+    CHECK(adapter.companion_follow_calls > 0, "issued Clip A companion follow");
     const uint64_t veh_id = brain.unit(0).vehicle.a;
+    CHECK(adapter.vehicle_racing[veh_id], "SET_VEHICLE_IS_RACING enabled in Clip A follow");
     CHECK(adapter.indestructible[veh_id], "indestructible applied");
     CHECK(near(adapter.top_speed_mod[veh_id], 1.6f), "top_speed_modifier applied");
 
-    // Player exits vehicle -> FollowingOnFoot & >8 m sprint
+    // Player exits vehicle -> FollowingOnFoot & >8 m sprint (and racing flag reverted)
     adapter.player.in_vehicle = false;
     adapter.player.position = {20.0f, 0.0f, 0.0f};
     for (int i = 0; i < 5; ++i) {
@@ -334,6 +445,7 @@ void test_fsm_lifecycle_and_hygiene() {
         brain.tick(0.25, now);
     }
     CHECK(brain.unit(0).state == convoy::UnitState::FollowingOnFoot, "exits to FollowingOnFoot");
+    CHECK(!adapter.vehicle_racing[veh_id], "SET_VEHICLE_IS_RACING reverted on player exit");
     CHECK(adapter.follow_ped_calls > 0 && adapter.last_follow_ped_speed >= 3.0f, "sprints when > 8 m away");
 
     // Story lead protection: aiming at Jason/Lucia must NOT trigger combat
@@ -397,19 +509,622 @@ void test_fault_isolation() {
     CHECK(brain.unit(0).state == convoy::UnitState::Faulted, "repeated spawn failures isolate slot into Faulted");
 }
 
+void test_adopt_closest_vehicle() {
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 0.0f, 0.0f};
+
+    convoy::Diagnostics diag(16, 0.0);
+    convoy::ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 0;
+    cfg.slots[0].crew_count = 2;
+    cfg.slots[1].crew_count = 2;
+    cfg.veh_indestructible = true;
+    cfg.veh_top_speed_mod = 1.4f;
+
+    convoy::ConvoyBrain brain(adapter, diag, cfg);
+    int slot = -1;
+
+    // No nearby vehicles
+    CHECK(brain.adopt_closest_vehicle(0.0, &slot) == convoy::AdoptResult::NoVehicleInView,
+          "adopt reports NoVehicleInView when empty");
+
+    // Two nearby vehicles: 18 m and 8 m
+    convoy::EntityRef far_veh{888, 0x5678};
+    convoy::EntityRef close_veh{777, 0x1234};
+    adapter.exists[777] = true;
+    adapter.dead[777] = false;
+    adapter.entity_pos[777] = {8.0f, 0.0f, 0.0f};
+    adapter.exists[888] = true;
+    adapter.dead[888] = false;
+    adapter.entity_pos[888] = {18.0f, 0.0f, 0.0f};
+    adapter.nearby_vehicles = {far_veh, close_veh};
+
+    // 1st call adopts closest (8 m) into slot 0
+    CHECK(brain.adopt_closest_vehicle(0.0, &slot) == convoy::AdoptResult::Adopted && slot == 0,
+          "adopts closest vehicle (8 m) into slot 0");
+    CHECK(brain.unit(0).vehicle == close_veh, "slot 0 owns closest vehicle");
+    CHECK(brain.unit(0).state == convoy::UnitState::Spawning, "spawns crew for slot 0");
+
+    // 2nd call excludes slot 0 and adopts next closest (18 m) into slot 1
+    CHECK(brain.adopt_closest_vehicle(0.1, &slot) == convoy::AdoptResult::Adopted && slot == 1,
+          "second call skips slot 0 and adopts 18 m vehicle into slot 1");
+    CHECK(brain.unit(1).vehicle == far_veh, "slot 1 owns second closest vehicle");
+
+    // Advance until crew boards -> Escorting
+    double now = 0.0;
+    for (int i = 0; i < 24; ++i) {
+        now += 0.25;
+        brain.tick(0.25, now);
+    }
+    CHECK(brain.unit(0).state == convoy::UnitState::Escorting, "slot 0 reaches Escorting");
+    CHECK(brain.unit(1).state == convoy::UnitState::Escorting, "slot 1 reaches Escorting");
+    CHECK(adapter.indestructible[777] && near(adapter.top_speed_mod[777], 1.4f), "hygiene applied to adopted vehicle");
+
+    // Dismiss cleanly reverts hygiene
+    brain.dismiss_all(now);
+    CHECK(!adapter.indestructible[777] && near(adapter.top_speed_mod[777], 1.0f), "dismiss reverts adopted vehicle hygiene");
+}
+
+void test_fleet_stress() {
+    using namespace convoy;
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 0.0f, 0.0f};
+
+    Diagnostics diag(32, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 0;
+    for (int i = 0; i < kMaxEscortSlots; ++i) cfg.slots[i].crew_count = 1;
+    ConvoyBrain brain(adapter, diag, cfg);
+
+    char row[96] = {};
+
+    // Scenario 1: Empty fleet render and navigation
+    for (int i = 0; i < kMaxEscortSlots; ++i) {
+        CHECK(brain.get_driver_status(i) == DriverStatus::None, "empty slot driver status is None");
+        format_fleet_slot_row(brain.unit(i).vehicle.valid(), brain.unit(i).vehicle_label,
+                              brain.unit(i).driver_label, brain.get_driver_status(i), row, sizeof(row));
+        CHECK(std::strcmp(row, "Empty") == 0, "empty slot renders as Empty");
+    }
+
+    // Scenario 2: Failed adopted driver auto-clears slot (car intact) and notifies user; subsequent adopts fill distinct slots
+    double now = 0.0;
+    std::vector<std::string> toasts;
+    brain.set_notify_callback([&](const char* m) { toasts.emplace_back(m); });
+
+    auto add_car = [&](uint64_t id, float dist, bool is_locked, const std::string& name = "") {
+        EntityRef e{id, 0xAAAA};
+        adapter.exists[id] = true;
+        adapter.dead[id] = false;
+        adapter.entity_pos[id] = {dist, 0.0f, 0.0f};
+        adapter.locked[id] = is_locked;
+        if (!name.empty()) adapter.veh_names[id] = name;
+        adapter.nearby_vehicles.push_back(e);
+        return e;
+    };
+
+    const EntityRef car0 = add_car(1001, 5.0f, false, "Sultan");
+    const EntityRef car1 = add_car(1002, 10.0f, false, "Buffalo");
+    const EntityRef car2 = add_car(1003, 15.0f, false, "Comet");
+
+    int slot = -1;
+    adapter.fail_next_spawns = true;
+    adapter.deleted_entities.clear();
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "car0 -> slot 0");
+    for (int i = 0; i < 6; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).state == UnitState::Unspawned, "failed adopted slot auto-clears to Unspawned");
+    CHECK(!brain.unit(0).vehicle.valid(), "failed adopted slot releases vehicle handle");
+    CHECK(adapter.exists[car0.a], "failed adopted vehicle NOT deleted");
+    bool saw_clear_toast = false;
+    for (const auto& t : toasts) {
+        if (t == "Driver failed to spawn for Slot 1. Slot cleared.") saw_clear_toast = true;
+    }
+    CHECK(saw_clear_toast, "failed adopted slot notifies user");
+
+    adapter.fail_next_spawns = false;
+    const int spawns_before_car1 = adapter.spawn_ped_calls;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "car0 retries cleanly in slot 0");
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 1, "car1 -> slot 1 (distinct slot)");
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 2, "car2 -> slot 2 (distinct slot)");
+    for (int i = 0; i < 16; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.spawn_ped_calls == spawns_before_car1 + 3, "unlocked adopts invoke driver spawn path");
+    CHECK(brain.unit(0).vehicle == car0 && brain.unit(1).vehicle == car1 && brain.unit(2).vehicle == car2, "slots 0, 1, 2 distinct");
+    CHECK(brain.get_driver_status(1) == DriverStatus::Active, "slot 1 driver Active");
+
+    // Scenario 3: Locked vehicle refusal (closest unlocked excluded; closest remaining is locked)
+    const EntityRef locked_car = add_car(2001, 3.0f, true, "LockedCar");
+    (void)locked_car;
+    const int deletes_before = adapter.deleted_count;
+    const int mods_before_lock = adapter.veh_mod_calls;
+    const int spawns_before_lock = adapter.spawn_ped_calls;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::VehicleLocked, "locked car refused");
+    CHECK(slot == -1, "locked car assigns no slot");
+    for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.spawn_ped_calls == spawns_before_lock, "locked car does NOT invoke driver spawn path");
+    CHECK(adapter.deleted_count == deletes_before && adapter.veh_mod_calls == mods_before_lock, "locked car untouched");
+    adapter.locked[2001] = false; // unlock for capacity test later
+
+    // Scenario 4: Remove Driver deletes driver ped ONLY, leaves vehicle untouched
+    const uint64_t drv1 = brain.unit(1).crew[0].a;
+    adapter.deleted_entities.clear();
+    const int mods_before_rm = adapter.veh_mod_calls;
+    CHECK(brain.remove_driver(1, now), "remove_driver succeeds on slot 1");
+    CHECK(adapter.veh_mod_calls == mods_before_rm, "remove_driver never modifies vehicle");
+    bool drv_deleted = false, veh_deleted = false;
+    for (uint64_t id : adapter.deleted_entities) {
+        if (id == drv1) drv_deleted = true;
+        if (id == car1.a) veh_deleted = true;
+    }
+    CHECK(drv_deleted, "driver ped deleted on remove_driver");
+    CHECK(!veh_deleted, "vehicle entity NOT deleted on remove_driver");
+    CHECK(!brain.unit(1).vehicle.valid() && brain.get_driver_status(1) == DriverStatus::None, "slot 1 cleared");
+
+    // Scenario 5: Remove Driver idempotency (double remove, no crash)
+    const int deletes_after_rm = adapter.deleted_count;
+    CHECK(!brain.remove_driver(1, now), "second remove_driver returns false");
+    CHECK(adapter.deleted_count == deletes_after_rm, "second remove_driver triggers zero deletes");
+
+    // Scenario 6: Stale/dead driver handle & missing vehicle handle
+    const uint64_t drv2 = brain.unit(2).crew[0].a;
+    adapter.dead[drv2] = true;
+    CHECK(brain.get_driver_status(2) == DriverStatus::Dead, "dead driver reports Dead");
+    adapter.exists[drv2] = false;
+    CHECK(brain.get_driver_status(2) == DriverStatus::Missing, "despawned driver reports Missing");
+    adapter.exists[car2.a] = false;
+    CHECK(brain.remove_driver(2, now), "remove_driver safely cleans stale/missing slot");
+    CHECK(!brain.unit(2).vehicle.valid(), "stale slot cleared cleanly");
+
+    // Scenario 7: Long vehicle/driver display names truncate safely
+    const std::string long_v(80, 'V');
+    const std::string long_d(80, 'D');
+    ConvoyUnit long_u;
+    long_u.vehicle = {9001, 0};
+    long_u.vehicle_label = long_v;
+    long_u.driver_label = long_d;
+    format_fleet_slot_row(true, long_v, long_d, DriverStatus::Active, row, sizeof(row));
+    CHECK(std::strlen(row) <= 45, "long fleet row truncated within safe width");
+    CHECK(std::string(row).find("...") != std::string::npos, "truncation uses ellipsis");
+
+    // Scenario 8: Full fleet capacity refuses 7th assignment cleanly
+    adapter.nearby_vehicles.clear();
+    adapter.locked.clear();
+    for (int i = 0; i < 7; ++i) {
+        add_car(3000 + i, 5.0f + float(i) * 2.0f, false, "Car" + std::to_string(i));
+    }
+    int filled = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted) ++filled;
+    }
+    CHECK(filled == 5, "remaining 5 free slots filled (slot 0 kept car0)");
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::ConvoyFull, "7th car returns ConvoyFull");
+}
+
+void test_ui_cleanup_fixes() {
+    using namespace convoy;
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 0.0f, 0.0f};
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 4;
+    for (int i = 0; i < kMaxEscortSlots; ++i) {
+        cfg.slots[i].enabled = (i < 2); // Verify deploy_all ignores stale disabled flags for slots 2..3
+        cfg.slots[i].crew_count = 1;
+    }
+    cfg.veh_indestructible = false;
+    cfg.veh_top_speed_mod = 1.0f;
+    cfg.hud_map_blips_enabled = true;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    double now = 0.0;
+
+    // 1. deploy_all respects escort_vehicle_count = 4 even when slots[2..3].enabled were false
+    brain.deploy_all(now);
+    for (int i = 0; i < 30; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.active_unit_count() == 4, "deploy_all spawns all 4 escort_vehicle_count slots");
+
+    const uint64_t deployed_veh0 = brain.unit(0).vehicle.a;
+    CHECK(adapter.exists[deployed_veh0], "deployed vehicle exists before dismiss");
+
+    // 2. sync_live_config applies indestructible and toggles blips off/on
+    const int removes_before = adapter.remove_blip_calls;
+    const int adds_before = adapter.add_blip_calls;
+    cfg.veh_indestructible = true;
+    cfg.veh_top_speed_mod = 1.5f;
+    cfg.hud_map_blips_enabled = false;
+    brain.sync_live_config();
+    CHECK(adapter.indestructible[deployed_veh0], "sync_live_config applies indestructible live");
+    CHECK(near(adapter.top_speed_mod[deployed_veh0], 1.5f), "sync_live_config applies top speed live");
+    CHECK(adapter.remove_blip_calls == removes_before + 4, "sync_live_config removes all active blips");
+    cfg.hud_map_blips_enabled = true;
+    brain.sync_live_config();
+    CHECK(adapter.add_blip_calls == adds_before + 4, "sync_live_config re-adds blips when enabled");
+
+    // 3. remove_driver reverts applied vehicle hygiene while keeping vehicle intact
+    CHECK(brain.remove_driver(0, now), "remove_driver succeeds on modified slot 0");
+    CHECK(!adapter.indestructible[deployed_veh0], "remove_driver reverts indestructible");
+    CHECK(near(adapter.top_speed_mod[deployed_veh0], 1.0f), "remove_driver reverts top_speed_mod");
+    CHECK(adapter.exists[deployed_veh0], "remove_driver leaves vehicle intact");
+
+    // 4. dismiss_all deletes deployed vehicles but keeps adopted vehicles intact
+    EntityRef adopted_car{5001, 0x1111};
+    adapter.exists[5001] = true;
+    adapter.dead[5001] = false;
+    adapter.entity_pos[5001] = {4.0f, 0.0f, 0.0f};
+    adapter.locked[5001] = false;
+    adapter.nearby_vehicles = {adopted_car};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted, "adopted car assigned");
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+    const uint64_t deployed_veh1 = brain.unit(1).vehicle.a;
+    brain.dismiss_all(now);
+    CHECK(!adapter.exists[deployed_veh1], "dismiss_all deletes deployed vehicle");
+    CHECK(adapter.exists[adopted_car.a], "dismiss_all leaves adopted vehicle intact");
+
+    // 5. active_unit_count excludes Faulted slots
+    adapter.fail_next_spawns = true;
+    cfg.escort_vehicle_count = 1;
+    cfg.slots[0].crew_count = 6;
+    brain.deploy_all(now);
+    for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).state == UnitState::Faulted, "deployed slot enters Faulted");
+    CHECK(brain.active_unit_count() == 0, "active_unit_count excludes Faulted slot");
+}
+
+void test_clock_skew_spawn_regression() {
+    using namespace convoy;
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 0.0f, 0.0f};
+
+    EntityRef car{4001, 0xCAFE};
+    adapter.exists[4001] = true;
+    adapter.dead[4001] = false;
+    adapter.entity_pos[4001] = {6.0f, 0.0f, 0.0f};
+    adapter.locked[4001] = false;
+    adapter.nearby_vehicles = {car};
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 0;
+    cfg.slots[0].crew_count = 1;
+    ConvoyBrain brain(adapter, diag, cfg);
+
+    // Simulate 30 s elapsed since game load before user triggers Adopt Closest Vehicle.
+    brain.tick(0.016, 30.0);
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(0.016, &slot) == AdoptResult::Adopted && slot == 0,
+          "clock-skew adopt succeeds");
+
+    double now = 30.0;
+    for (int i = 0; i < 16; ++i) {
+        now += 0.2;
+        brain.tick(0.2, now);
+    }
+    CHECK(brain.spawn_canceled_cleanups() == 0, "driver spawn not timed out by clock skew");
+    CHECK(brain.get_driver_status(0) == DriverStatus::Active, "driver active after clock-skew adopt");
+    CHECK(brain.unit(0).state == UnitState::Escorting, "slot reaches Escorting after clock-skew adopt");
+}
+
+void test_driving_call_recorder() {
+    using namespace convoy;
+    const std::string trace_path = "build\\test_convoy_trace.log";
+    std::remove(trace_path.c_str());
+
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 0.0f, 0.0f};
+    adapter.player.speed_mps = 15.0f;
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 1;
+    cfg.slots[0].crew_count = 1;
+    cfg.trace_driving_calls = false;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    brain.configure_trace(trace_path, false);
+
+    double now = 0.0;
+    brain.deploy_all(now);
+    for (int i = 0; i < 20; ++i) {
+        now += 0.2;
+        brain.tick(0.2, now);
+    }
+    CHECK(brain.unit(0).state == UnitState::Escorting, "recorder test unit reaches Escorting");
+    CHECK(brain.trace_recorder().lines_written() == 0, "toggle OFF writes zero trace lines");
+    {
+        std::ifstream check_off(trace_path, std::ios::binary);
+        CHECK(!check_off.good(), "toggle OFF does not create trace file");
+    }
+
+    // Enable trace: chase_follow_flags change triggers 1 dispatch + 1 heartbeat; repeated ticks stay throttled.
+    brain.set_trace_enabled(true);
+    cfg.chase_follow_flags = 0x00051B7Au;
+    for (int i = 0; i < 5; ++i) {
+        now += 0.1;
+        brain.tick(0.1, now);
+    }
+    CHECK(brain.trace_recorder().lines_written() == 2, "identical ticks throttle to 1 dispatch + 1 heartbeat");
+
+    // Parameter change writes immediately.
+    cfg.chase_follow_flags = 0x00051B7Bu;
+    now += 0.25;
+    brain.tick(0.25, now);
+    const uint64_t after_param_change = brain.trace_recorder().lines_written();
+    CHECK(after_param_change == 3, "chase_follow_flags change writes immediately");
+
+    // Advance past 1.0 s heartbeat interval to confirm 1 Hz heartbeat fires.
+    now += 1.1;
+    brain.tick(0.1, now);
+    CHECK(brain.trace_recorder().lines_written() > after_param_change, "1 Hz heartbeat fires after 1 s");
+
+    {
+        std::ifstream in(trace_path, std::ios::binary);
+        CHECK(in.good(), "trace file exists when enabled");
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string content = ss.str();
+        CHECK(content.find("timestamp_ms | slot | func_or_native") != std::string::npos, "trace file includes header");
+        CHECK(content.find("TASK_VEHICLE_CHASE") != std::string::npos, "trace file records TASK_VEHICLE_CHASE");
+        CHECK(content.find("HEARTBEAT") != std::string::npos, "trace file records HEARTBEAT");
+    }
+
+    // Verify max_bytes rotation caps file size.
+    DrivingCallRecorder capped(256, 1.0);
+    capped.set_path(trace_path);
+    capped.set_enabled(true);
+    for (int i = 0; i < 10; ++i) {
+        capped.record_call(double(i), 0, "TASK_VEHICLE_ESCORT", 2, 10.0f + float(i), 0xC0024u, 8.0f, 12.0f, "cap_test");
+    }
+    CHECK(capped.bytes_written() <= 256, "recorder rotation enforces max_bytes cap");
+
+    // Verify INI round-trip preserves trace_driving_calls.
+    NamedPreset p;
+    p.id = "trace_test";
+    p.config.trace_driving_calls = true;
+    const std::string ini = serialize_presets_ini({p});
+    std::vector<NamedPreset> parsed;
+    CHECK(parse_presets_ini(ini, parsed) && parsed.size() == 1 && parsed[0].config.trace_driving_calls,
+          "trace_driving_calls persists through INI round-trip");
+
+    std::remove(trace_path.c_str());
+}
+
+void test_single_file_driving_ai() {
+    using namespace convoy;
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 0.0f, 0.0f};
+    adapter.player.speed_mps = 15.0f;
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 3;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.acquire_car_dist_m = 55.0f;
+    cfg.warp_enabled = false;
+    for (int i = 0; i < 3; ++i) cfg.slots[i].crew_count = 1;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    double now = 0.0;
+    brain.deploy_all(now);
+    for (int i = 0; i < 40; ++i) {
+        now += 0.2;
+        brain.tick(0.2, now);
+    }
+    CHECK(brain.unit(0).state == UnitState::Escorting, "slot 0 Escorting");
+    CHECK(brain.unit(1).state == UnitState::Escorting, "slot 1 Escorting");
+    CHECK(brain.unit(2).state == UnitState::Escorting, "slot 2 Escorting");
+
+    const EntityRef veh0 = brain.unit(0).vehicle;
+    const EntityRef veh1 = brain.unit(1).vehicle;
+    const EntityRef veh2 = brain.unit(2).vehicle;
+    const EntityRef drv0 = brain.unit(0).crew[0];
+    const EntityRef drv1 = brain.unit(1).crew[0];
+    const EntityRef drv2 = brain.unit(2).crew[0];
+
+    // 1. Clip A single-file driver-ped chain: slot 0 -> player.ped, slot 1 -> drv0, slot 2 -> drv1.
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == adapter.player.ped, "slot 0 targets player ped");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv1.a] == drv0, "slot 1 targets slot 0 driver ped");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv2.a] == drv1, "slot 2 targets slot 1 driver ped");
+    CHECK(adapter.last_chase_flags_by_driver[drv0.a] == 0x00051B7Bu, "slot 0 uses captured 0x00051B7B chase flags");
+    CHECK(adapter.vehicle_racing[veh0.a] && adapter.vehicle_racing[veh1.a] && adapter.vehicle_racing[veh2.a],
+          "SET_VEHICLE_IS_RACING enabled on all 3 convoy vehicles");
+
+    // 2. No per-tick re-dispatch or cruise-speed polling when state/target/flags are unchanged.
+    const int chase_before_idle = adapter.companion_follow_calls;
+    const int cruise_before_idle = adapter.cruise_speed_calls;
+    for (int i = 0; i < 20; ++i) {
+        now += 0.1;
+        brain.tick(0.1, now);
+    }
+    CHECK(adapter.companion_follow_calls == chase_before_idle, "no repeated Clip A dispatch when unchanged");
+    CHECK(adapter.cruise_speed_calls == cruise_before_idle, "no cruise-speed polling during Clip A chase");
+
+    // 3. Removing middle slot 1 reverts racing flag (car intact) and re-links slot 2 -> drv0;
+    //    removing slot 0 reverts racing flag and re-links slot 2 -> player.ped.
+    CHECK(brain.remove_driver(1, now), "remove slot 1 succeeds");
+    CHECK(!adapter.vehicle_racing[veh1.a] && adapter.exists[veh1.a], "remove_driver reverts racing flag without deleting vehicle");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv2.a] == drv0, "slot 2 re-links to slot 0 driver ped");
+    CHECK(brain.remove_driver(0, now), "remove slot 0 succeeds");
+    CHECK(!adapter.vehicle_racing[veh0.a] && adapter.exists[veh0.a], "remove_driver reverts slot 0 racing flag");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv2.a] == adapter.player.ped, "slot 2 falls back to player ped");
+
+    // 4. On-foot safety guard: player exits vehicle -> stops chase and reverts racing flag.
+    const int clears_before_exit = adapter.clear_tasks_calls;
+    adapter.player.in_vehicle = false;
+    for (int i = 0; i < 3; ++i) {
+        now += 0.1;
+        brain.tick(0.1, now);
+    }
+    CHECK(brain.unit(2).state == UnitState::FollowingOnFoot, "slot 2 exits to FollowingOnFoot when player exits");
+    CHECK(!adapter.vehicle_racing[veh2.a], "slot 2 reverts racing flag on player exit");
+    CHECK(adapter.clear_tasks_calls > clears_before_exit, "slot 2 clears chase task on player exit");
+
+    // 5. Clip B Chauffeur waypoint drive: single-dispatch, 0x00110003 style, pace 2->3 on RushedChase.
+    brain.dismiss_all(now);
+    cfg.escort_vehicle_count = 1;
+    cfg.chauffeur_enabled = true;
+    cfg.drive_style_preset = DriveStylePreset::EscortTactical;
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = false;
+    adapter.player.has_waypoint = true;
+    adapter.player.waypoint_pos = {200.0f, 300.0f, 10.0f};
+    adapter.waypoint_drive_calls = 0;
+    brain.deploy_all(now);
+    for (int i = 0; i < 12; ++i) {
+        now += 0.2;
+        brain.tick(0.2, now);
+    }
+    CHECK(brain.unit(0).state == UnitState::Chauffeur, "redeployed slot 0 enters Chauffeur");
+    const int wp_after_first = adapter.waypoint_drive_calls;
+    CHECK(wp_after_first == 1, "Chauffeur dispatches Clip B waypoint once");
+    CHECK(adapter.last_waypoint_style == 0x00110003u && adapter.last_waypoint_pace == 2,
+          "Chauffeur uses 0x00110003 style and pace_mode=2");
+    cfg.drive_style_preset = DriveStylePreset::RushedChase;
+    for (int i = 0; i < 10; ++i) {
+        now += 0.2;
+        brain.tick(0.2, now);
+    }
+    CHECK(adapter.waypoint_drive_calls == wp_after_first + 1 && adapter.last_waypoint_pace == 3,
+          "RushedChase switches Chauffeur once to pace_mode=3");
+
+    // 6. INI round-trip for driving_style (0x00110003), chase_follow_flags, chase_ideal_distance_m, and aggressiveness.
+    NamedPreset p;
+    p.id = "drive_ai";
+    p.config.driving_style = 0x00110003u;
+    p.config.chase_follow_flags = 0x00051B7Bu;
+    p.config.chase_ideal_distance_m = 12.5f;
+    p.config.driver_aggressiveness = 0.85f;
+    std::vector<NamedPreset> parsed;
+    CHECK(parse_presets_ini(serialize_presets_ini({p}), parsed) && parsed.size() == 1, "INI round-trip parses");
+    CHECK(parsed[0].config.driving_style == 0x00110003u, "driving_style 0x00110003 round-trips");
+    CHECK(parsed[0].config.chase_follow_flags == 0x00051B7Bu, "chase_follow_flags round-trips");
+    CHECK(near(parsed[0].config.chase_ideal_distance_m, 12.5f), "chase_ideal_distance_m round-trips");
+    CHECK(near(parsed[0].config.driver_aggressiveness, 0.85f), "driver_aggressiveness round-trips");
+
+    const std::string clamp_ini =
+        "[preset.dec]\n"
+        "driving_style=256\n"
+        "driver_aggressiveness=1.5\n"
+        "[preset.low]\n"
+        "driver_aggressiveness=-0.2\n";
+    CHECK(parse_presets_ini(clamp_ini, parsed) && parsed.size() == 2, "decimal & clamp INI parses");
+    CHECK(parsed[0].config.driving_style == 256u, "driving_style decimal parses");
+    CHECK(near(parsed[0].config.driver_aggressiveness, 1.0f), "driver_aggressiveness clamps high to 1.0");
+    CHECK(near(parsed[1].config.driver_aggressiveness, 0.0f), "driver_aggressiveness clamps low to 0.0");
+}
+
+void test_ui_controller_isolation() {
+    using namespace convoy;
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.position = {10.0f, 20.0f, 30.0f};
+    adapter.exists[1] = true;
+    adapter.exists[2] = true;
+
+    Diagnostics diag;
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 1;
+    cfg.slots[0].crew_count = 1;
+    ConvoyBrain brain(adapter, diag, cfg);
+    ConvoyController controller(brain, cfg);
+
+    int hud_sync_calls = 0;
+    controller.set_hud_visibility_callback([&]() { ++hud_sync_calls; });
+    controller.set_hud_status_strip_enabled(false);
+    controller.set_hud_world_markers_enabled(true);
+    CHECK(hud_sync_calls == 2, "hud visibility callback triggered by setters");
+    CHECK(!controller.config().hud_status_strip_enabled, "hud status strip setter updates config");
+
+    // Deploy and advance spawn so FleetSlotView and HudStateView reflect live unit state
+    controller.deploy();
+    for (int i = 0; i < 6; ++i) brain.tick(0.016, double(i + 1) * 0.05);
+
+    const FleetSlotView fv = controller.fleet_slot_view(0);
+    CHECK(fv.has_vehicle, "fleet slot view reports assigned vehicle");
+    CHECK(fv.driver_status == DriverStatus::Active, "fleet slot view reports active driver");
+
+    const HudStateView hv = controller.hud_state_view(true);
+    CHECK(hv.deployed, "hud state view reports deployed");
+    CHECK(!hv.status_strip_enabled, "hud state view mirrors strip flag");
+    CHECK(hv.units[0].has_world_pos, "hud state view provides world position without EntityRef");
+
+    char msg[96] = {};
+    format_adopt_feedback(AdoptResult::VehicleLocked, -1, "", msg, sizeof(msg));
+    CHECK(std::strcmp(msg, "Car is locked. Driver not assigned.") == 0, "locked adopt feedback formatted");
+    format_adopt_feedback(AdoptResult::Adopted, 2, "Buffalo STX", msg, sizeof(msg));
+    CHECK(std::string(msg).find("Slot 3") != std::string::npos, "adopted feedback includes 1-based slot");
+
+    controller.set_accuracy(55.0f);
+    CHECK(near(controller.config().accuracy, 55.0f), "accuracy setter updates config");
+    CHECK(controller.dismiss_and_reset(), "dismiss_and_reset returns true when active");
+    CHECK(!controller.is_deployed(), "controller reports not deployed after dismiss");
+}
+
 } // namespace
 
 int main() {
-    test_math();
-    test_config_store();
-    test_spawn_cancellation();
-    test_fsm_lifecycle_and_hygiene();
-    test_fault_isolation();
+    run_test("math", test_math);
+    run_test("config_store", test_config_store);
+    run_test("spawn_cancellation", test_spawn_cancellation);
+    run_test("fsm_lifecycle_and_hygiene", test_fsm_lifecycle_and_hygiene);
+    run_test("fault_isolation", test_fault_isolation);
+    run_test("adopt_closest_vehicle", test_adopt_closest_vehicle);
+    run_test("fleet_stress", test_fleet_stress);
+    run_test("ui_cleanup_fixes", test_ui_cleanup_fixes);
+    run_test("clock_skew_spawn_regression", test_clock_skew_spawn_regression);
+    run_test("driving_call_recorder", test_driving_call_recorder);
+    run_test("single_file_driving_ai", test_single_file_driving_ai);
+    run_test("ui_controller_isolation", test_ui_controller_isolation);
 
     if (g_failures == 0) {
-        std::printf("[PASS] All Convoy & Escort offline selftests passed.\n");
+        std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);
         return 0;
     }
-    std::fprintf(stderr, "[FAIL] %d selftest assertion(s) failed.\n", g_failures);
+    std::fprintf(stderr, "[FAIL] %d/%d tests passed, %zu failed:", g_tests_passed, g_tests_run, g_failed_tests.size());
+    for (const auto& name : g_failed_tests) {
+        std::fprintf(stderr, " %s", name.c_str());
+    }
+    std::fprintf(stderr, " (%d assertion failures)\n", g_failures);
     return 1;
 }

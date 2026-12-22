@@ -1,8 +1,11 @@
 #pragma once
 
-#include "convoy_brain.h"
-#include "hud_widgets.h"
+#include "convoy_controller.h"
+#include "kerosene_addon.h"
 #include "order_input.h"
+
+#include <array>
+#include <string>
 
 struct KeroseneApiV1;
 
@@ -12,21 +15,23 @@ namespace convoy {
 // while honoring API 1.3 caps (<= 4,096 rows, <= 128 dropdown items).
 class UiMenu {
 public:
-    UiMenu(ConvoyBrain& brain, ConvoyConfig& config, Diagnostics& diag, OrderInput& orders, HudWidgets& hud);
+    UiMenu(ConvoyController& controller, OrderInput& orders);
 
-    void build(const KeroseneApiV1* api, const std::string& data_dir);
+    void build(const KeroseneApiV1* api);
+    void sync_fleet_labels();
 
 private:
-    void save_presets_now();
+    struct SlotUiCtx {
+        UiMenu* self = nullptr;
+        int slot_index = 0;
+    };
 
     const KeroseneApiV1* api_ = nullptr;
-    ConvoyBrain& brain_;
-    ConvoyConfig& config_;
-    Diagnostics& diag_;
+    ConvoyController& controller_;
     OrderInput& orders_;
-    HudWidgets& hud_;
-    std::string data_dir_;
-    double ui_clock_s_ = 0.0;
+    std::array<SlotUiCtx, kMaxEscortSlots> slot_ctxs_{};
+    std::array<KeroItem, kMaxEscortSlots> slot_links_{};
+    std::array<std::string, kMaxEscortSlots> last_slot_labels_{};
 };
 
 } // namespace convoy

@@ -1,10 +1,13 @@
 #include "order_input.h"
 #include "kerosene_addon.h"
+#include "ui_strings.h"
+
+#include <cstdio>
 
 namespace convoy {
 
-OrderInput::OrderInput(ConvoyBrain& brain, Diagnostics& diag)
-    : brain_(brain), diag_(diag) {}
+OrderInput::OrderInput(ConvoyController& controller, Diagnostics& diag)
+    : controller_(controller), diag_(diag) {}
 
 void KEROSENE_CALL OrderInput::on_hotkey_cb(void* user, KeroHotkey hotkey, uint32_t event) {
     if (event != KEROSENE_HOTKEY_DOWN || !user) return;
@@ -12,24 +15,40 @@ void KEROSENE_CALL OrderInput::on_hotkey_cb(void* user, KeroHotkey hotkey, uint3
 }
 
 void OrderInput::dispatch(KeroHotkey hk) {
-    clock_s_ += 0.016;
     if (hk == hk_deploy_recall) {
-        if (brain_.is_deployed()) brain_.dismiss_all(clock_s_);
-        else brain_.deploy_all(clock_s_);
+        if (controller_.is_deployed()) controller_.dismiss_and_reset();
+        else controller_.deploy();
     } else if (hk == hk_cycle_formation) {
-        brain_.cycle_formation();
+        const FormationPreset p = controller_.cycle_formation();
+        if (api_ && api_->notify) {
+            char msg[64];
+            std::snprintf(msg, sizeof(msg), "Formation: %s", to_string(p));
+            api_->notify(api_->context, msg);
+        }
     } else if (hk == hk_cycle_roe) {
-        brain_.cycle_roe();
+        const RoePosture r = controller_.cycle_roe();
+        if (api_ && api_->notify) {
+            char msg[64];
+            std::snprintf(msg, sizeof(msg), "ROE: %s", to_string(r));
+            api_->notify(api_->context, msg);
+        }
     } else if (hk == hk_order_stay_follow) {
-        brain_.order_stay_follow_toggle();
+        controller_.order_stay_follow_toggle();
     } else if (hk == hk_order_holster) {
-        brain_.order_holster_toggle();
+        controller_.order_holster_toggle();
     } else if (hk == hk_order_post) {
-        brain_.order_post_at_player();
+        controller_.order_post_at_player();
     } else if (hk == hk_order_takedown) {
-        brain_.order_takedown_aimed();
+        controller_.order_takedown_aimed();
     } else if (hk == hk_emergency_regroup) {
-        brain_.emergency_regroup(clock_s_);
+        controller_.emergency_regroup();
+    } else if (hk == hk_adopt_vehicle) {
+        const AdoptActionResult ar = controller_.adopt_closest_vehicle();
+        if (api_ && api_->notify) {
+            char msg[96];
+            format_adopt_feedback(ar.result, ar.slot_index, ar.vehicle_label, msg, sizeof(msg));
+            api_->notify(api_->context, msg);
+        }
     }
 }
 
@@ -62,6 +81,7 @@ void OrderInput::register_hotkeys(const KeroseneApiV1* api) {
     hk_order_post        = reg("order_post",        "Order: Guard Post",      "Post guard at player position/heading (H analog).", 'H', KEROSENE_HOTKEY_OFF_BY_DEFAULT);
     hk_order_takedown    = reg("order_takedown",    "Order: Takedown Aimed",  "Controller-safe takedown order (U analog).", 'U', KEROSENE_HOTKEY_OFF_BY_DEFAULT);
     hk_emergency_regroup = reg("emergency_regroup", "Emergency Regroup",      "Force immediate regroup / warp catch-up.", 0, KEROSENE_HOTKEY_OFF_BY_DEFAULT);
+    hk_adopt_vehicle     = reg("adopt_vehicle",     "Adopt Closest Vehicle",  "Add the closest vehicle to you into the convoy (default: none).", 0, KEROSENE_HOTKEY_OFF_BY_DEFAULT);
 
     diag_.log(LogLevel::Info, 0.0, "Registered Addon API 1.3 convoy hotkeys.");
 }
@@ -72,7 +92,7 @@ void OrderInput::populate_hotkey_rows(const KeroseneApiV1* api, KeroMenu menu) {
     const KeroHotkey list[] = {
         hk_deploy_recall, hk_cycle_formation, hk_cycle_roe,
         hk_order_stay_follow, hk_order_holster, hk_order_post,
-        hk_order_takedown, hk_emergency_regroup
+        hk_order_takedown, hk_emergency_regroup, hk_adopt_vehicle
     };
     for (KeroHotkey h : list) {
         if (h) api->add_hotkey_row(c, menu, h);
@@ -85,7 +105,7 @@ void OrderInput::clear_hotkeys(const KeroseneApiV1* api) {
     KeroHotkey* list[] = {
         &hk_deploy_recall, &hk_cycle_formation, &hk_cycle_roe,
         &hk_order_stay_follow, &hk_order_holster, &hk_order_post,
-        &hk_order_takedown, &hk_emergency_regroup
+        &hk_order_takedown, &hk_emergency_regroup, &hk_adopt_vehicle
     };
     for (KeroHotkey* h : list) {
         if (*h) {

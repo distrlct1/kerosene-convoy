@@ -1,0 +1,78 @@
+#pragma once
+
+#include "convoy_unit.h"
+#include "driving_trace.h"
+#include "native_adapter.h"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+
+namespace convoy {
+
+// Owns escort, follow, catch-up, chauffeur, stuck recovery, and warp driving AI.
+class DrivingController {
+public:
+    using TransitionFn = std::function<void(ConvoyUnit&, UnitState, double)>;
+
+    DrivingController(INativeAdapter& adapter, ConvoyConfig& config, DrivingCallRecorder& trace);
+
+    void reset_drive_tracking(ConvoyUnit& u, double now_s) noexcept;
+    uint32_t resolve_driving_style() const noexcept;
+    int resolve_escort_mode(int slot_index) const noexcept;
+    EntityRef resolve_escort_target(
+        int slot_index,
+        const PlayerSnapshot& player,
+        const std::array<ConvoyUnit, kMaxEscortSlots>& units) const;
+    EntityRef resolve_follow_target_ped(
+        int slot_index,
+        const PlayerSnapshot& player,
+        const std::array<ConvoyUnit, kMaxEscortSlots>& units) const;
+    void stop_companion_chase(ConvoyUnit& u);
+    bool is_drive_task_ended(const ConvoyUnit& u) const;
+
+    void refresh_vehicle_escort(
+        ConvoyUnit& u,
+        const PlayerSnapshot& player,
+        const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        double now_s);
+    void relink_downstream_slots(
+        int removed_slot,
+        std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        double now_s);
+
+    void tick_escorting(
+        ConvoyUnit& u,
+        const PlayerSnapshot& player,
+        const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        const Vec3& unit_pos,
+        bool has_threat,
+        double dt_s,
+        double now_s,
+        const TransitionFn& transition);
+
+    void tick_chauffeur(
+        ConvoyUnit& u,
+        const PlayerSnapshot& player,
+        const Vec3& unit_pos,
+        double now_s,
+        const TransitionFn& transition);
+
+    void tick_stuck_recovery(
+        ConvoyUnit& u,
+        double now_s,
+        const TransitionFn& transition);
+
+    void tick_catchup_warp(
+        ConvoyUnit& u,
+        const PlayerSnapshot& player,
+        double now_s,
+        const TransitionFn& transition);
+
+private:
+    INativeAdapter& adapter_;
+    ConvoyConfig& config_;
+    DrivingCallRecorder& trace_;
+};
+
+} // namespace convoy

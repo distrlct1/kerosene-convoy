@@ -97,15 +97,57 @@ Items marked **[PENDING PHASE 1 LIVE TRACE]** must be captured in-game using Vic
 
 ---
 
-## 2. [PENDING PHASE 1 LIVE TRACE] Items
+## 2. Live Probe Results (`VODKA`, ViceHook `0x1b00`, GTA VI `1794606036`, `2026-12-21`)
 
-Trace in-game under ViceHook `0.28.1` on GTA VI `v1.0.2.1` and replace placeholder defaults in `src/native_adapter.cpp`:
+- All 16/16 probed convoy natives returned `exists=1`: `TASK_VEHICLE_ESCORT`, `TASK_VEHICLE_FOLLOW`, `TASK_VEHICLE_DRIVE_TO_COORD`, `TASK_VEHICLE_DRIVE_WANDER`, `TASK_VEHICLE_CHASE`, `SET_VEHICLE_LIGHTS`, `SET_VEHICLE_SIREN`, `SET_VEHICLE_LIMIT_SPEED_WHEN_PLAYER_INACTIVE`, `TASK_ENTER_VEHICLE`, `TASK_WARP_PED_INTO_VEHICLE`, `GET_PED_IN_VEHICLE_SEAT`, `IS_VEHICLE_SEAT_FREE`, `IS_ENTITY_A_VEHICLE`, `GET_GAMEPLAY_CAM_COORD`, `GET_GAMEPLAY_CAM_ROT`, `SET_RELATIONSHIP_BETWEEN_GROUPS` (`0xC8A5C85240DA1476`).
+- All 3/3 dynamic `game_fields` returned `status=1`:
+  - `vehicle.top_speed_modifier`: float at `+0x460` of vehicle component.
+  - `vehicle.siren.state`: byte at `+0x60` of vehicle component.
+  - `ped.knock_off_vehicle`: bits at `+0xB08` of ped component.
+- World pool counts observed: `vehicles=420`, `peds=324` (size `worldGetAll` buffers dynamically).
+- **Seat indices verified:** `seat_-1` = driver (`free=0, occupied=1, is_player=1`); `seat_0..seat_4` = passenger seats (`free=1`).
+- **`GET_GAMEPLAY_CAM_ROT(2)` verified in radians:** `(-0.360009, 1.64029e-08, -1.36659)`.
+- **64-bit model key confirmed:** `get_entity_model64` returned full player key `0x6B13B6B43F959856` (re-run probe `2026-12-21`, `vehicles=458`, `peds=311`).
+- **Bug fixed:** `ENTITY::GET_ENTITY_MODEL` in `natives.h` returns 32-bit `Hash`, truncating 64-bit model keys (player returned `0x000000003F959856`). Call `vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, ent)` directly.
+
+---
+
+## 3. [PENDING PHASE 1 LIVE TRACE] Items
+
+Trace in-game under ViceHook `0.27.0+` / `0.28.1` on GTA VI `v1.0.2.1` and replace remaining placeholders in `src/native_adapter.cpp`:
 
 1. **`TASK_VEHICLE_ESCORT` `p3` (escort mode enum ints)** — confirm left/right/behind/ahead integers.
 2. **`TASK_VEHICLE_FOLLOW` `p6` (`BOOL`)** — confirm semantics of the 7th parameter (GTA V had 6 params).
 3. **`SET_VEHICLE_LIGHTS` `p1` (light mode ints)** — confirm Auto / Off / On / HighBeam values.
-4. **`drivingStyle` bitmask (`Hash`)** — GTA V flags (`786603`, `786468`, `1074528293`, etc.) are unverified on GTA VI except `0x4000000` (GPS route follow on `TASK_VEHICLE_DRIVE_WANDER`). Use the **Advanced / Debug > Raw Driving Style Int** menu item for live A/B testing.
-5. **Seat index conventions** — confirm driver seat (`-1` vs `0`) and passenger indices for `TASK_ENTER_VEHICLE`, `TASK_WARP_PED_INTO_VEHICLE`, `GET_PED_IN_VEHICLE_SEAT`, `IS_VEHICLE_SEAT_FREE`.
-6. **`SET_RELATIONSHIP_BETWEEN_GROUPS` relationship ints** — confirm Companion / Respect / Hate integer constants.
-7. **Rubber / Non-lethal ammo support on NPCs** — verify whether ViceHook/native ammo overrides apply to AI squad members.
-8. **Jason & Lucia 64-bit model keys** — confirm exact model keys for companion detection beyond relationship group checks.
+4. **`drivingStyle` bitmask (`Hash`)** — GTA V flags (`786603`, `786468`, `1074528293`, etc.) are unverified on GTA VI except `0x4000000` (GPS route follow on `TASK_VEHICLE_DRIVE_WANDER`). Use **Advanced / Debug > Raw Driving Style Int** for live A/B testing.
+5. **`SET_RELATIONSHIP_BETWEEN_GROUPS` relationship ints** — confirm Companion / Respect / Hate integer constants.
+6. **Rubber / Non-lethal ammo support on NPCs** — verify whether ViceHook/native ammo overrides apply to AI squad members.
+7. **Jason & Lucia 64-bit model keys** — re-read with 64-bit `get_entity_model64` (lower 32 bits of player key confirmed `0x3F959856`).
+
+---
+
+## 4. P0 Extended Native Audit (`natives.h` + Kerosene MIT, `2026-12-21`)
+
+| Native | Hash | Exact `natives.h` Signature | Key Finding |
+| --- | --- | --- | --- |
+| `AUDIO::SET_SIREN_WITH_NO_DRIVER` | `0x4691430DE010F97C` | `void (Entity p0, BOOL p1)` | Confirmed in local `natives.h:145`. |
+| `VEHICLE::SET_VEHICLE_ENGINE_ON` | `0x3465D18749B305EB` | `void (Entity p0, BOOL p1, BOOL p2, BOOL p3)` | 4 params (`natives.h:7306`). |
+| `VEHICLE::SET_VEHICLE_DOORS_LOCKED` | `0xF8A2AA2669087595` | `void (Entity p0, int p1)` | State `1` = unlocked (`Kerosene/src/nokey.cpp:9,26`). |
+| `VEHICLE::GET_VEHICLE_DOOR_LOCK_STATUS` | `0xB0DB962C379802EB` | `int (Entity p0)` | `0`/`1` = unlocked, `>= 2` = locked (`natives.h:7070`). |
+| `VEHICLE::GET_VEHICLE_DOORS_LOCKED_FOR_PLAYER` | `0xBE533EC3A71E2B6E` | `BOOL (Entity p0, Entity p1)` | Confirmed (`natives.h:7068`). |
+| `VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS` | `0xEA19D1F9563AA0E3` | `int (Entity p0)` | 1 param (`natives.h:7084`). |
+| `PED::SET_PED_INTO_VEHICLE` | `0x61E3F9C208A4F29D` | `void (Entity p0, Entity p1, int p2)` | Wait ~1.5 s after fresh spawn (probe P2). |
+| `PED::SET_PED_CONFIG_FLAG` | `0x40BE3B9CE6EC01B3` | `void (Entity p0, int p1, BOOL p2)` | Flag IDs mostly unmapped. |
+| `ENTITY::SET_ENTITY_VISIBLE` | `0x37B27ED0E86B4B03` | `void (Entity p0, BOOL p1)` | 2 params (no GTA V 3rd bool). |
+| `ENTITY::IS_ENTITY_VISIBLE` | `0x805BFB3500369134` | `BOOL (Entity p0)` | Confirmed (`natives.h:1106`). |
+| `ENTITY::SET_ENTITY_ALPHA` | `0xE2618458F20896D4` | `void (Entity p0, int p1, BOOL p2)` | Ghost-driver option (probe P4). |
+| `ENTITY::RESET_ENTITY_ALPHA` | `0xB88626548BB4610B` | `void (Entity p0)` | Cleanup after `SET_ENTITY_ALPHA`. |
+| `ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION` | `0xB7EC78A51FA7F137` | `void (Entity p0, BOOL p1, BOOL p2)` | Test `keepPhysics` in P4. |
+| `ENTITY::SET_ENTITY_AS_MISSION_ENTITY` | `0xF7D1A79123E63D77` | `void (Entity p0, BOOL p1, BOOL p2)` | Check `IS_ENTITY_A_MISSION_ENTITY` first. |
+| `ENTITY::IS_ENTITY_A_MISSION_ENTITY` | `0xB24B442EEC7E6F09` | `BOOL (Entity p0)` | Confirmed (`natives.h:1076`). |
+| `ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED` | `0xE9D4698BB68E2D07` | `void (Any p0)` | **Pointer `&ref` confirmed** (`Kerosene/src/game.cpp:379`). |
+| `VEHICLE::SET_VEHICLE_AS_NO_LONGER_NEEDED` | `0xBE729DC69D64058B` | `void (Any p0)` | Pass pointer `&ref` like `SET_ENTITY_AS_NO_LONGER_NEEDED`. |
+| `TASK::GET_SCRIPT_TASK_STATUS` | `0x79CD772A880E4147` | `int (Entity p0, Hash p1, BOOL p2)` | **3 params** (`natives.h:6210`). |
+| `TASK::CLEAR_PED_TASKS` | `0xE9500D321E10C3ED` | `void (Entity p0, BOOL p1, BOOL p2)` | **3 params** (`natives.h:6166`). |
+
+- **Heading-unit note:** Live VODKA probes recorded `heading_rad=1.49471` and `0.984841` (radians). `scripts\probe_matrix.bat -Probe P0` confirms a 90° turn live (`~1.57 rad` vs `~90 deg`).

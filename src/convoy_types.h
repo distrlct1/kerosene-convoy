@@ -119,6 +119,23 @@ enum class DisembarkPolicy : int {
     NeverLeaveDriver,
 };
 
+enum class DriverStatus : int {
+    None = 0,
+    Spawning,
+    Active,
+    Dead,
+    Missing,
+};
+
+enum class AdoptResult : int {
+    Adopted = 0,
+    NoVehicleInView,
+    AlreadyInConvoy,
+    ConvoyFull,
+    NotDriveable,
+    VehicleLocked,
+};
+
 // 14-state per-unit FSM (spec.md §7.1)
 enum class UnitState : int {
     Unspawned = 0,
@@ -219,7 +236,10 @@ struct ConvoyConfig {
     bool match_leader_speed = true;
     bool limit_when_inactive = false;
     float driver_ability = 1.0f;
-    float driver_aggressiveness = 0.5f;
+    float driver_aggressiveness = 0.8f;
+    uint32_t driving_style = 0x00110003u; // Captured RydeMe fast style (omits 0x4000 speed cap); bits 0x10000/0x100000 unconfirmed.
+    uint32_t chase_follow_flags = 0x00051B7Bu; // Captured Clip A TASK_VEHICLE_CHASE p2 (exact bit meanings unconfirmed).
+    float chase_ideal_distance_m = 0.0f;       // 0 = Rockstar default; >0 sets SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE.
     DriveStylePreset drive_style_preset = DriveStylePreset::EscortTactical;
     int32_t drive_style_raw_int = 0; // Editable live in Advanced/Debug for Phase 1 A/B testing
     bool flag_stop_for_vehicles = true;
@@ -229,6 +249,7 @@ struct ConvoyConfig {
     bool horn_clear_traffic = false;
     bool chauffeur_enabled = false;
     float chauffeur_arrival_radius_m = 8.0f;
+    bool trace_driving_calls = false;
 
     // Combat & ROE (§6.4)
     RoePosture roe_posture = RoePosture::Defensive;

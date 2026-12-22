@@ -25,3 +25,5 @@ third_party/
 values.ini
 convoy_presets.ini
 posts.ini
+phase1_report.txt
+convoy_probe_results.txt

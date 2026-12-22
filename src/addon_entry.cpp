@@ -6,14 +6,17 @@
 #endif
 
 #include "kerosene_addon.h"
-#include "config_store.h"
+#include "catalog_loader.h"
 #include "convoy_brain.h"
+#include "convoy_controller.h"
 #include "convoy_types.h"
 #include "diagnostics.h"
+#include "file_io.h"
 #include "hud_widgets.h"
-#include "native_adapter.h"
 #include "order_input.h"
+#include "preset_store.h"
 #include "ui_menu.h"
+#include "vicehook_adapter.h"
 
 #include <cstdio>
 #include <cstring>
@@ -29,6 +32,7 @@ struct AddonRuntime {
     std::string data_dir;
     std::unique_ptr<convoy::ViceHookNativeAdapter> adapter;
     std::unique_ptr<convoy::ConvoyBrain> brain;
+    std::unique_ptr<convoy::ConvoyController> controller;
     std::unique_ptr<convoy::OrderInput> orders;
     std::unique_ptr<convoy::HudWidgets> hud;
     std::unique_ptr<convoy::UiMenu> ui;
@@ -44,6 +48,7 @@ void KEROSENE_CALL on_tick(void* /*user*/, double dt_seconds) {
     if (!g_rt || !g_rt->brain) return;
     g_rt->elapsed_s += dt_seconds;
     g_rt->brain->tick(dt_seconds, g_rt->elapsed_s);
+    if (g_rt->ui) g_rt->ui->sync_fleet_labels();
 }
 
 void KEROSENE_CALL on_event(void* /*user*/, const KeroEventV1* ev) {
@@ -120,15 +125,29 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
 
     load_addon_data(*g_rt);
 
-    g_rt->adapter = std::make_unique<convoy::ViceHookNativeAdapter>(api, g_rt->diag);
-    g_rt->brain   = std::make_unique<convoy::ConvoyBrain>(*g_rt->adapter, g_rt->diag, g_rt->config);
-    g_rt->orders  = std::make_unique<convoy::OrderInput>(*g_rt->brain, g_rt->diag);
-    g_rt->hud     = std::make_unique<convoy::HudWidgets>(*g_rt->brain, *g_rt->adapter, g_rt->config);
-    g_rt->ui      = std::make_unique<convoy::UiMenu>(*g_rt->brain, g_rt->config, g_rt->diag, *g_rt->orders, *g_rt->hud);
+    g_rt->adapter    = std::make_unique<convoy::ViceHookNativeAdapter>(api, g_rt->diag);
+    g_rt->brain      = std::make_unique<convoy::ConvoyBrain>(*g_rt->adapter, g_rt->diag, g_rt->config);
+    const std::string trace_path = g_rt->data_dir.empty() ? "convoy_trace.log" : (g_rt->data_dir + "convoy_trace.log");
+    g_rt->brain->configure_trace(trace_path, g_rt->config.trace_driving_calls);
+
+    g_rt->controller = std::make_unique<convoy::ConvoyController>(*g_rt->brain, g_rt->config);
+    g_rt->controller->set_data_dir(g_rt->data_dir);
+
+    g_rt->orders     = std::make_unique<convoy::OrderInput>(*g_rt->controller, g_rt->diag);
+    g_rt->hud        = std::make_unique<convoy::HudWidgets>(*g_rt->controller);
+    g_rt->controller->set_hud_visibility_callback([]() {
+        if (g_rt && g_rt->hud && g_rt->api) {
+            g_rt->hud->sync_visibility(g_rt->api);
+        }
+    });
+    g_rt->ui         = std::make_unique<convoy::UiMenu>(*g_rt->controller, *g_rt->orders);
 
     g_rt->orders->register_hotkeys(api);
     g_rt->hud->create(api);
-    g_rt->ui->build(api, g_rt->data_dir);
+    g_rt->ui->build(api);
+    g_rt->brain->set_notify_callback([api](const char* msg) {
+        if (api && api->notify && msg) api->notify(api->context, msg);
+    });
 
     api->register_tick(api->context, on_tick, nullptr);
 

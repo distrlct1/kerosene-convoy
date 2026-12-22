@@ -1,0 +1,27 @@
+# Build outputs and caches
+build/
+out/
+.vs/
+*.asi
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+*.tlog
+*.lastbuildstate
+
+# Vendor SDKs and git metadata
+third_party/
+.git/
+
+# Logs and temporary files
+*.log
+*.tmp
+phase1_report.txt
+convoy_probe_results.txt

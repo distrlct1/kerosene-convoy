@@ -1,7 +1,6 @@
 #pragma once
 
-#include "convoy_brain.h"
-#include "native_adapter.h"
+#include "convoy_controller.h"
 
 struct KeroseneApiV1;
 struct KeroHudFrameV1;
@@ -14,7 +13,7 @@ namespace convoy {
 // 2. Fullscreen world_to_screen escort chevrons/distance tags
 class HudWidgets {
 public:
-    HudWidgets(ConvoyBrain& brain, INativeAdapter& adapter, ConvoyConfig& config);
+    explicit HudWidgets(ConvoyController& controller);
 
     void create(const KeroseneApiV1* api);
     void sync_visibility(const KeroseneApiV1* api);
@@ -27,9 +26,7 @@ private:
     void draw_markers(const KeroHudFrameV1* frame);
 
     const KeroseneApiV1* api_ = nullptr;
-    ConvoyBrain& brain_;
-    INativeAdapter& adapter_;
-    ConvoyConfig& config_;
+    ConvoyController& controller_;
     KeroHud hud_status_ = 0;
     KeroHud hud_markers_ = 0;
 };

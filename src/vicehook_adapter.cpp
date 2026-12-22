@@ -1,17 +1,18 @@
-#include "native_adapter.h"
+#include "vicehook_adapter.h"
 
 #ifdef CONVOY_WITH_VICEHOOK
 
-#include "kerosene_addon.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "main.h"
 #include "types.h"
 #include "nativecaller.h"
 #include "natives.h"
 
 #include <algorithm>
-#include <atomic>
-#include <cstring>
-#include <memory>
+#include <vector>
 
 namespace convoy {
 namespace {
@@ -40,72 +41,19 @@ inline Vec3 from_vh_vec(const Vector3& v) noexcept {
     return Vec3{v.x, v.y, v.z};
 }
 
-struct SpawnJobPayload {
-    const KeroseneApiV1* api = nullptr;
-    bool is_vehicle = true;
-    ModelKey key = 0;
-    Vec3 pos;
-    float heading_rad = 0.0f;
-    volatile long* state = nullptr;
-    volatile long* canceled = nullptr;
-    uint64_t* out_a = nullptr;
-    uint64_t* out_b = nullptr;
-};
-
-void KEROSENE_CALL spawn_worker_job(void* user) {
-    std::unique_ptr<SpawnJobPayload> p(static_cast<SpawnJobPayload*>(user));
-    if (!p || !p->api || !p->state) return;
-
-    if (InterlockedCompareExchange(p->canceled, 0, 0) != 0) {
-        InterlockedExchange(p->state, 2);
-        return;
-    }
-
-    uint64_t made[2] = {0, 0};
-    const int32_t rc = p->is_vehicle
-        ? p->api->spawn_vehicle(p->api->context, p->key, p->pos.x, p->pos.y, p->pos.z, p->heading_rad, made)
-        : p->api->spawn_ped(p->api->context, p->key, p->pos.x, p->pos.y, p->pos.z, p->heading_rad, made);
-
-    if (rc == KEROSENE_OK && (made[0] != 0 || made[1] != 0)) {
-        if (InterlockedCompareExchange(p->canceled, 0, 0) != 0) {
-            p->api->delete_spawned(p->api->context, made);
-            InterlockedExchange(p->state, 2);
-            return;
-        }
-        *p->out_a = made[0];
-        *p->out_b = made[1];
-        InterlockedExchange(p->state, 1);
-    } else {
-        InterlockedExchange(p->state, 2);
-    }
+// ENTITY::GET_ENTITY_MODEL in natives.h returns 32-bit Hash; invoke directly as uint64_t to preserve 64-bit model keys.
+inline uint64_t get_entity_model64(Entity e) {
+    return vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, e);
 }
 
 } // namespace
 
 ViceHookNativeAdapter::ViceHookNativeAdapter(const KeroseneApiV1* api, Diagnostics& diag)
-    : api_(api), diag_(diag) {}
+    : diag_(diag)
+    , spawner_(api) {}
 
 ViceHookNativeAdapter::~ViceHookNativeAdapter() {
     revert_all_hygiene();
-    for (auto* p : pending_spawns_) {
-        InterlockedExchange(&p->canceled, 1);
-        delete p;
-    }
-    pending_spawns_.clear();
-}
-
-void ViceHookNativeAdapter::track_vehicle(const EntityRef& v) {
-    if (!v.valid()) return;
-    if (std::find(modified_vehicles_.begin(), modified_vehicles_.end(), v) == modified_vehicles_.end()) {
-        modified_vehicles_.push_back(v);
-    }
-}
-
-void ViceHookNativeAdapter::track_ped(const EntityRef& p) {
-    if (!p.valid()) return;
-    if (std::find(modified_peds_.begin(), modified_peds_.end(), p) == modified_peds_.end()) {
-        modified_peds_.push_back(p);
-    }
 }
 
 PlayerSnapshot ViceHookNativeAdapter::query_player() {
@@ -124,7 +72,7 @@ PlayerSnapshot ViceHookNativeAdapter::query_player() {
         snap.in_vehicle = true;
         snap.vehicle = from_vh(veh);
         snap.speed_mps = ENTITY::GET_ENTITY_SPEED(veh);
-        snap.vehicle_model = ENTITY::GET_ENTITY_MODEL(veh);
+        snap.vehicle_model = get_entity_model64(veh);
         const Entity drv = VEHICLE::GET_PED_IN_VEHICLE_SEAT(veh, constants_.seat_driver);
         snap.is_driver = (drv == ped);
     } else {
@@ -158,7 +106,7 @@ float ViceHookNativeAdapter::get_entity_speed_mps(const EntityRef& e) {
 
 ModelKey ViceHookNativeAdapter::get_entity_model(const EntityRef& e) {
     if (!e.valid()) return 0;
-    return static_cast<ModelKey>(ENTITY::GET_ENTITY_MODEL(to_vh(e)));
+    return get_entity_model64(to_vh(e));
 }
 
 EntityRef ViceHookNativeAdapter::get_vehicle_ped_is_in(const EntityRef& ped) {
@@ -179,6 +127,21 @@ bool ViceHookNativeAdapter::is_vehicle_seat_free(const EntityRef& veh, int seat_
 bool ViceHookNativeAdapter::is_vehicle_driveable(const EntityRef& veh) {
     if (!veh.valid()) return false;
     return VEHICLE::IS_VEHICLE_DRIVEABLE(to_vh(veh), FALSE, FALSE) != FALSE;
+}
+
+bool ViceHookNativeAdapter::is_vehicle_locked(const EntityRef& veh) {
+    if (!veh.valid()) return false;
+    const Entity v = to_vh(veh);
+    // Lock state 0 = none, 1 = unlocked (Kerosene/src/nokey.cpp:9,26), >= 2 = locked.
+    const int lock_status = VEHICLE::GET_VEHICLE_DOOR_LOCK_STATUS(v);
+    if (lock_status >= 2) return true;
+    const Entity me = PLAYER::PLAYER_PED_ID();
+    if (me.valid() && VEHICLE::GET_VEHICLE_DOORS_LOCKED_FOR_PLAYER(v, me) != FALSE) return true;
+    return false;
+}
+
+std::string ViceHookNativeAdapter::get_vehicle_display_name(const EntityRef& /*veh*/, ModelKey key) {
+    return catalog_.get_display_name(key);
 }
 
 bool ViceHookNativeAdapter::find_safe_ground_near(const Vec3& near_pos, float max_radius_m, Vec3& out_pos, float& out_heading_rad) {
@@ -221,6 +184,53 @@ bool ViceHookNativeAdapter::get_aimed_entity(EntityRef& out_target) {
     return false;
 }
 
+bool ViceHookNativeAdapter::find_closest_vehicle(
+    float max_dist_m,
+    const std::vector<EntityRef>& exclude,
+    EntityRef& out_vehicle) {
+
+    const Entity me = PLAYER::PLAYER_PED_ID();
+    if (!me.valid() || !ENTITY::DOES_ENTITY_EXIST(me)) return false;
+
+    const Vector3 my_pos = ENTITY::GET_ENTITY_COORDS(me, TRUE);
+    const Entity my_veh = PED::GET_VEHICLE_PED_IS_USING(me, FALSE);
+
+    const int total = worldGetAll(VH_WORLD_VEHICLES, nullptr, 0);
+    if (total <= 0) return false;
+
+    std::vector<Entity> vehs(static_cast<size_t>(total));
+    const int n = worldGetAll(VH_WORLD_VEHICLES, vehs.data(), total);
+    if (n <= 0) return false;
+
+    float best_dist_sq = max_dist_m * max_dist_m;
+    Entity best{};
+
+    for (int i = 0; i < n; ++i) {
+        const Entity v = vehs[i];
+        if (!v.valid() || v == my_veh) continue;
+
+        const EntityRef ref = from_vh(v);
+        if (std::find(exclude.begin(), exclude.end(), ref) != exclude.end()) continue;
+
+        if (!ENTITY::DOES_ENTITY_EXIST(v) || ENTITY::IS_ENTITY_DEAD(v)) continue;
+        if (!VEHICLE::IS_VEHICLE_DRIVEABLE(v, FALSE, FALSE)) continue;
+
+        const Vector3 p = ENTITY::GET_ENTITY_COORDS(v, TRUE);
+        const float dx = p.x - my_pos.x;
+        const float dy = p.y - my_pos.y;
+        const float dz = p.z - my_pos.z;
+        const float dist_sq = dx * dx + dy * dy + dz * dz;
+        if (dist_sq <= best_dist_sq) {
+            best_dist_sq = dist_sq;
+            best = v;
+        }
+    }
+
+    if (!best.valid()) return false;
+    out_vehicle = from_vh(best);
+    return true;
+}
+
 bool ViceHookNativeAdapter::is_story_lead(const EntityRef& ped) {
     // [PENDING PHASE 1 LIVE TRACE] Extend with verified Jason/Lucia 64-bit model keys.
     const Entity me = PLAYER::PLAYER_PED_ID();
@@ -239,107 +249,27 @@ std::vector<EntityRef> ViceHookNativeAdapter::find_hostile_threats(const Vec3& /
 }
 
 uint64_t ViceHookNativeAdapter::spawn_vehicle_begin(ModelKey key, const Vec3& pos, float heading_rad) {
-    if (!api_ || !KEROSENE_API_HAS(api_, spawn_vehicle) || !KEROSENE_API_HAS(api_, post_job)) {
-        return 0;
-    }
-    auto* slot = new PendingJobSpawn{};
-    slot->token = next_spawn_token_++;
-    pending_spawns_.push_back(slot);
-
-    auto payload = std::make_unique<SpawnJobPayload>();
-    payload->api = api_;
-    payload->is_vehicle = true;
-    payload->key = key;
-    payload->pos = pos;
-    payload->heading_rad = heading_rad;
-    payload->state = &slot->state;
-    payload->canceled = &slot->canceled;
-    payload->out_a = &slot->entity_a;
-    payload->out_b = &slot->entity_b;
-
-    if (api_->post_job(api_->context, "Convoy vehicle spawn", spawn_worker_job, payload.get()) != KEROSENE_OK) {
-        pending_spawns_.pop_back();
-        delete slot;
-        return 0;
-    }
-    payload.release();
-    return slot->token;
+    return spawner_.spawn_vehicle_begin(key, pos, heading_rad);
 }
 
 uint64_t ViceHookNativeAdapter::spawn_ped_begin(ModelKey key, const Vec3& pos, float heading_rad) {
-    if (!api_ || !KEROSENE_API_HAS(api_, spawn_ped) || !KEROSENE_API_HAS(api_, post_job)) {
-        return 0;
-    }
-    auto* slot = new PendingJobSpawn{};
-    slot->token = next_spawn_token_++;
-    pending_spawns_.push_back(slot);
-
-    auto payload = std::make_unique<SpawnJobPayload>();
-    payload->api = api_;
-    payload->is_vehicle = false;
-    payload->key = key;
-    payload->pos = pos;
-    payload->heading_rad = heading_rad;
-    payload->state = &slot->state;
-    payload->canceled = &slot->canceled;
-    payload->out_a = &slot->entity_a;
-    payload->out_b = &slot->entity_b;
-
-    if (api_->post_job(api_->context, "Convoy ped spawn", spawn_worker_job, payload.get()) != KEROSENE_OK) {
-        pending_spawns_.pop_back();
-        delete slot;
-        return 0;
-    }
-    payload.release();
-    return slot->token;
+    return spawner_.spawn_ped_begin(key, pos, heading_rad);
 }
 
 SpawnPollStatus ViceHookNativeAdapter::spawn_poll(uint64_t handle, EntityRef& out_entity) {
-    for (auto it = pending_spawns_.begin(); it != pending_spawns_.end(); ++it) {
-        PendingJobSpawn* p = *it;
-        if (p->token != handle) continue;
-        const long st = InterlockedCompareExchange(&p->state, 0, 0);
-        if (st == 0) return SpawnPollStatus::Pending;
-        if (st == 1) {
-            out_entity = EntityRef{p->entity_a, p->entity_b};
-            delete p;
-            pending_spawns_.erase(it);
-            return SpawnPollStatus::Ready;
-        }
-        delete p;
-        pending_spawns_.erase(it);
-        return SpawnPollStatus::Failed;
-    }
-    return SpawnPollStatus::Failed;
+    return spawner_.spawn_poll(handle, out_entity);
 }
 
 void ViceHookNativeAdapter::spawn_cancel(uint64_t handle) {
-    for (auto* p : pending_spawns_) {
-        if (p->token == handle) {
-            InterlockedExchange(&p->canceled, 1);
-            return;
-        }
-    }
+    spawner_.spawn_cancel(handle);
 }
 
 void ViceHookNativeAdapter::delete_entity(const EntityRef& e) {
-    if (!e.valid()) return;
-    if (api_ && KEROSENE_API_HAS(api_, delete_spawned)) {
-        const uint64_t h[2] = {e.a, e.b};
-        if (api_->delete_spawned(api_->context, h) == KEROSENE_OK) return;
-    }
-    if (ENTITY::DOES_ENTITY_EXIST(to_vh(e))) {
-        Entity handle = to_vh(e);
-        ENTITY::DELETE_ENTITY(reinterpret_cast<Any>(&handle));
-    }
+    spawner_.delete_entity(e);
 }
 
 ModelKey ViceHookNativeAdapter::resolve_model_key(const char* name) {
-    if (!name || !*name) return 0;
-    if (api_ && KEROSENE_API_HAS(api_, model_key)) {
-        return static_cast<ModelKey>(api_->model_key(api_->context, name));
-    }
-    return 0;
+    return spawner_.resolve_model_key(name);
 }
 
 void ViceHookNativeAdapter::set_entity_coords_heading(const EntityRef& e, const Vec3& pos, float heading_rad) {
@@ -398,6 +328,41 @@ void ViceHookNativeAdapter::task_vehicle_drive_to_coord(
                                       static_cast<int>(driving_style), stop_radius_m, -1.0f);
 }
 
+void ViceHookNativeAdapter::task_vehicle_companion_follow(
+    const EntityRef& driver, const EntityRef& veh, const EntityRef& target_ped,
+    uint32_t chase_flags, float ideal_distance_m) {
+    if (!driver.valid() || !veh.valid() || !target_ped.valid()) return;
+    const Entity d = to_vh(driver);
+    const Entity v = to_vh(veh);
+    const Entity t = to_vh(target_ped);
+    // Clip A Jason/Lucia sequence (unconfirmed flags/hashes noted explicitly).
+    AITRANSPORT::SET_TRANSPORT_CONFIG_FLAG(v, 86, FALSE);   // flag 86 unconfirmed
+    AITRANSPORT::SET_TRANSPORT_CONFIG_FLAG(v, 3, FALSE);    // flag 3 unconfirmed
+    TASK::_0xA270090D76B26A72(d, 48, TRUE);                 // unconfirmed hash
+    TASK::_0xA270090D76B26A72(d, 176, TRUE);                // unconfirmed hash
+    VEHICLE::_0x92D2F165D48A28BA(v, FALSE);                 // unconfirmed hash
+    TASK::TASK_VEHICLE_CHASE(d, t, static_cast<int>(chase_flags)); // 0x00051B7B unconfirmed flags
+    if (ideal_distance_m > 0.0f) {
+        TASK::SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE(d, ideal_distance_m);
+    }
+    TASK::_0xA012FE5FF833DC7F(v, 2500, 30.0f);              // unconfirmed hash
+    hygiene_.set_vehicle_is_racing(veh, true);
+}
+
+void ViceHookNativeAdapter::task_vehicle_drive_waypoint(
+    const EntityRef& veh, int pace_mode, const Vec3& dest,
+    float speed_mps, uint32_t driving_style) {
+    if (!veh.valid()) return;
+    const Entity v = to_vh(veh);
+    // Clip B RydeMe sequence (pace_mode 2=normal, 3=hurry; exact enum & hashes unconfirmed).
+    VEHICLE::_0x8604DA1A956F997C(v, FALSE);                 // unconfirmed hash
+    TASK::_CLEAR_VEHICLE_TASKS(v);
+    VEHICLE::STOP_BRINGING_VEHICLE_TO_HALT(v);
+    VEHICLE::_0x92D2F165D48A28BA(v, FALSE);                 // unconfirmed hash
+    TASK::_0xB79C24D385DE0363(v, pace_mode, to_vh_vec(dest), speed_mps, static_cast<Hash>(driving_style)); // unconfirmed hash
+    VEHICLE::_0x8604DA1A956F997C(v, TRUE);                  // unconfirmed hash
+}
+
 void ViceHookNativeAdapter::task_vehicle_chase(const EntityRef& driver, const EntityRef& target_ent) {
     if (!driver.valid() || !target_ent.valid()) return;
     TASK::TASK_VEHICLE_CHASE(to_vh(driver), to_vh(target_ent), 0);
@@ -432,6 +397,16 @@ void ViceHookNativeAdapter::set_drive_cruise_speed(const EntityRef& ped, float s
     TASK::SET_DRIVE_TASK_CRUISE_SPEED(to_vh(ped), speed_mps);
 }
 
+void ViceHookNativeAdapter::set_drive_task_max_cruise_speed(const EntityRef& ped, float speed_mps) {
+    if (!ped.valid()) return;
+    TASK::SET_DRIVE_TASK_MAX_CRUISE_SPEED(to_vh(ped), speed_mps);
+}
+
+int ViceHookNativeAdapter::get_script_task_status(const EntityRef& ped, uint32_t task_hash) {
+    if (!ped.valid() || task_hash == 0u) return 1;
+    return TASK::GET_SCRIPT_TASK_STATUS(to_vh(ped), static_cast<Hash>(task_hash), FALSE);
+}
+
 void ViceHookNativeAdapter::set_driver_ability(const EntityRef& ped, float ability) {
     if (!ped.valid()) return;
     PED::SET_DRIVER_ABILITY(to_vh(ped), ability);
@@ -457,12 +432,7 @@ void ViceHookNativeAdapter::set_vehicle_lights(const EntityRef& veh, LightsMode 
 }
 
 void ViceHookNativeAdapter::set_vehicle_siren(const EntityRef& veh, bool on, bool muted) {
-    if (!veh.valid()) return;
-    // SET_VEHICLE_SIREN (0x1B9107B9A2DDFF65, inferred-high in ViceHook HEAD natives.h)
-    vh::invoke<void>(0x1B9107B9A2DDFF65ull, to_vh(veh), on ? TRUE : FALSE);
-    VEHICLE::SET_VEHICLE_HAS_MUTED_SIRENS(to_vh(veh), muted ? TRUE : FALSE);
-    gameFieldSet(to_vh(veh), "vehicle.siren.state", on ? 1.0 : 0.0);
-    track_vehicle(veh);
+    hygiene_.set_vehicle_siren(veh, on, muted);
 }
 
 void ViceHookNativeAdapter::set_vehicle_tyres_can_burst(const EntityRef& veh, bool can_burst) {
@@ -494,7 +464,12 @@ void ViceHookNativeAdapter::give_and_select_weapon(const EntityRef& ped, ModelKe
 void ViceHookNativeAdapter::set_ped_holstered(const EntityRef& ped, bool holstered) {
     if (!ped.valid()) return;
     if (holstered) {
-        WEAPON::SET_CURRENT_PED_WEAPON(to_vh(ped), 0xA2719263u /* unarmed fallback; verify in Phase 1 */, TRUE, 0, FALSE, FALSE, 0);
+        WEAPON::SET_CURRENT_PED_WEAPON(to_vh(ped), 0xA2719263u /* unarmed fallback */, TRUE, 0, FALSE, FALSE, 0);
+    } else {
+        const Hash best = WEAPON::GET_BEST_PED_WEAPON(to_vh(ped), FALSE, FALSE);
+        if (best != 0) {
+            WEAPON::SET_CURRENT_PED_WEAPON(to_vh(ped), best, TRUE, 0, FALSE, FALSE, 0);
+        }
     }
 }
 
@@ -518,91 +493,43 @@ float ViceHookNativeAdapter::get_entity_health_ratio(const EntityRef& e) {
 }
 
 void ViceHookNativeAdapter::set_ped_godmode(const EntityRef& ped, bool on) {
-    if (!ped.valid()) return;
-    ENTITY::SET_ENTITY_INVINCIBLE(to_vh(ped), on ? TRUE : FALSE);
-    if (on) track_ped(ped);
+    hygiene_.set_ped_godmode(ped, on);
 }
 
 void ViceHookNativeAdapter::set_ped_health_mult(const EntityRef& ped, float mult) {
-    if (!ped.valid() || mult <= 0.0f) return;
-    const int mx = ENTITY::GET_ENTITY_MAX_HEALTH(to_vh(ped), FALSE);
-    if (mx > 0) {
-        ENTITY::SET_ENTITY_HEALTH(to_vh(ped), static_cast<int>(mx * mult), Entity{}, FALSE, FALSE);
-    }
+    hygiene_.set_ped_health_mult(ped, mult);
 }
 
 void ViceHookNativeAdapter::set_ped_no_knockoff(const EntityRef& ped, bool no_knockoff) {
-    if (!ped.valid()) return;
-    gameFieldSet(to_vh(ped), "ped.knock_off_vehicle", no_knockoff ? 1.0 : 0.0);
-    if (no_knockoff) track_ped(ped);
+    hygiene_.set_ped_no_knockoff(ped, no_knockoff);
 }
 
 void ViceHookNativeAdapter::set_vehicle_indestructible(const EntityRef& veh, bool on) {
-    if (!veh.valid()) return;
-    // Kerosene 0.14.2-alpha hygiene rule: retain parts & ALWAYS revert on disable/dismiss/unload.
-    ENTITY::SET_ENTITY_INVINCIBLE(to_vh(veh), on ? TRUE : FALSE);
-    VEHICLE::SET_VEHICLE_STRONG(to_vh(veh), on ? TRUE : FALSE);
-    VEHICLE::SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED(to_vh(veh), on ? FALSE : TRUE);
-    if (on) track_vehicle(veh);
+    hygiene_.set_vehicle_indestructible(veh, on);
 }
 
 void ViceHookNativeAdapter::auto_repair_if_damaged(const EntityRef& veh) {
-    if (!veh.valid()) return;
-    // Kerosene 0.14.2-alpha #256 lesson: repair ONLY when real damage exists.
-    const float eng = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(to_vh(veh));
-    const float body = VEHICLE::GET_VEHICLE_BODY_HEALTH(to_vh(veh));
-    if (eng < 995.0f || body < 995.0f) {
-        VEHICLE::SET_VEHICLE_FIXED(to_vh(veh));
-    }
+    hygiene_.auto_repair_if_damaged(veh);
 }
 
 void ViceHookNativeAdapter::set_vehicle_top_speed_modifier(const EntityRef& veh, float modifier) {
-    if (!veh.valid()) return;
-    gameFieldSet(to_vh(veh), "vehicle.top_speed_modifier", static_cast<double>(modifier));
-    if (modifier != 1.0f) track_vehicle(veh);
+    hygiene_.set_vehicle_top_speed_modifier(veh, modifier);
+}
+
+void ViceHookNativeAdapter::set_vehicle_is_racing(const EntityRef& veh, bool racing) {
+    hygiene_.set_vehicle_is_racing(veh, racing);
 }
 
 void ViceHookNativeAdapter::revert_all_hygiene() {
-    for (const auto& v : modified_vehicles_) {
-        if (!v.valid()) continue;
-        if (ENTITY::DOES_ENTITY_EXIST(to_vh(v))) {
-            ENTITY::SET_ENTITY_INVINCIBLE(to_vh(v), FALSE);
-            VEHICLE::SET_VEHICLE_STRONG(to_vh(v), FALSE);
-            VEHICLE::SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED(to_vh(v), TRUE);
-            gameFieldSet(to_vh(v), "vehicle.top_speed_modifier", 1.0);
-        }
-    }
-    modified_vehicles_.clear();
-
-    for (const auto& p : modified_peds_) {
-        if (!p.valid()) continue;
-        if (ENTITY::DOES_ENTITY_EXIST(to_vh(p))) {
-            ENTITY::SET_ENTITY_INVINCIBLE(to_vh(p), FALSE);
-            gameFieldSet(to_vh(p), "ped.knock_off_vehicle", 0.0);
-        }
-    }
-    modified_peds_.clear();
-
-    for (int id : active_blips_) {
-        mapMarkerRemove(id);
-    }
-    active_blips_.clear();
+    hygiene_.revert_all();
 }
 
 int ViceHookNativeAdapter::add_entity_blip(const EntityRef& e, uint32_t style_colour) {
-    if (!e.valid()) return 0;
-    const int id = mapMarkerAddForEntity(to_vh(e), VH_MARKER_FRIENDLY);
-    if (id > 0) {
-        if (style_colour != 0) mapMarkerColour(id, style_colour);
-        active_blips_.push_back(id);
-    }
-    return id;
+    return hygiene_.add_entity_blip(e, style_colour);
 }
 
 void ViceHookNativeAdapter::remove_blip(int blip_id) {
-    if (blip_id <= 0) return;
-    mapMarkerRemove(blip_id);
-    active_blips_.erase(std::remove(active_blips_.begin(), active_blips_.end(), blip_id), active_blips_.end());
+    hygiene_.remove_blip(blip_id);
 }
 
 void ViceHookNativeAdapter::play_radio_cue(const Vec3& pos, float volume) {

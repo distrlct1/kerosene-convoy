@@ -1,0 +1,45 @@
+# Progress (v0.0.1)
+
+## Baseline Status
+- Base commit: `41fa783` on `main`.
+- Build: `build.bat` builds `build\ViceHook.lib`, `build\selftest.exe`, `build\ConvoyEscort.asi`, and runs `build\selftest.exe` automatically in step `[4/4]`.
+- Offline tests: `build\selftest.exe` prints pass/fail test count summary (12/12 passing).
+- Refactored `src/` into one-job-per-file modules (Layers 0–6) with strict UI isolation behind `ConvoyController` and automated boundary checks in `scripts/verify.ps1`.
+- Implemented single-file convoy chaining (Slot 0 -> `player.vehicle`, Slot N -> nearest active preceding slot with immediate re-link), event-driven task dispatch with `GET_SCRIPT_TASK_STATUS` recovery, post-dispatch `SET_DRIVE_TASK_CRUISE_SPEED`/`MAX_CRUISE_SPEED`, `CatchupDrive`/`Chauffeur`/`CombatInVehicle` interval guards, and INI `driving_style` (`0x0` default) + `driver_aggressiveness` (`0.8` default, clamped `0.0-1.0`).
+- Mirrored Rockstar Clip A (`SET_TRANSPORT_CONFIG_FLAG(86/3,false)`, `_0xA270090D76B26A72(48/176,true)`, `_0x92D2F165D48A28BA(false)`, `TASK_VEHICLE_CHASE(..., 0x00051B7B)`, `_0xA012FE5FF833DC7F(2500,30.0f)`, `SET_VEHICLE_IS_RACING(true)`) for single-file driver-ped chaining and Clip B (`_0xB79C24D385DE0363`, `0x00110003`, `pace_mode 2/3`) for single-dispatch Chauffeur; reverted `SET_VEHICLE_IS_RACING(false)` in `vicehook_hygiene.cpp`; deleted dead `tick_catchup_drive()` and chase cruise-speed polling. Exact meanings of `0x00051B7B`, `_0xA012FE5FF833DC7F`, `_0xA270090D76B26A72`, `_0x92D2F165D48A28BA`, `_0xB79C24D385DE0363`, `_0x8604DA1A956F997C` remain unconfirmed.
+- Added `## Engineering Ownership` to `AGENTS.md`, `scripts/capture_trace_count.{ps1,bat}` (Clip A/B count diff done), and updated `scripts/capture_game_driving_ai.ps1` to a 20-native split argument capture (`trace_args_follow.log`, `trace_args_rydeme.log`).
+- Removed `Escorting -> CatchupDrive` hijack at `> acquire_car_dist_m` so mounted escorts stay on `TASK_VEHICLE_ESCORT` across all distances.
+- Completed read-only driving AI audit, repo binding check, and added toggleable throttled `DrivingCallRecorder` (`convoy_trace.log`, 512 KiB cap, 1 Hz heartbeat, zero writes when off).
+- Completed 8-point UI & fleet cleanup: cut `Advanced / Debug` and dead toggles (`Radio Cues`, `Target Protected NPCs`, `Acquire Catch-Up Car`, `Chauffeur Mode`), merged `Manage Fleet` to 6 rows, renamed dev-jargon labels, and wired live `sync_live_config()` + `catalogGet` vehicle display names.
+- Fixed adopted-car safety and async feedback: `dismiss_all` releases adopted cars intact, `remove_driver` reverts applied vehicle hygiene, failed adopted spawns auto-clear and notify the user, `deploy_all` honors `escort_vehicle_count`, and `active_unit_count` excludes `Faulted` slots.
+- Fixed `Order: Holster / Arm` unholster using `GET_BEST_PED_WEAPON`, added formation/ROE cycle toasts, and checked `save_presets_now()` return value.
+- Fixed clock-skew spawn timeout by using a single monotonic `last_now_s_` clock inside `ConvoyBrain` (`deploy_all`, `adopt_closest_vehicle`).
+- Export check: `ConvoyEscort.asi` exports `kerosene_addon_info`, `kerosene_addon_init`, `kerosene_addon_manifest`, `kerosene_addon_shutdown`.
+
+## Working Features
+- Clean-room MIT SDK audit documented in `/docs/PHASE0_SDK_AUDIT.md` and `/docs/NATIVE_FINDINGS_1021.md`.
+- 9 decoupled C++17 addon modules implemented under `src/`.
+- Pure radian formation math, narrow-road collapse, and speed matching.
+- Atomic INI persistence (`convoy_presets.ini`, `posts.ini`) and 2,000-entry-capped catalog loader.
+- Async spawn queue with monotonic `generation_id` cancellation and late-arrival deletion.
+- Independent 14-state per-unit FSM with round-robin ticks and hygiene revert tracking.
+- Paginated Kerosene API 1.3 menu, conflict-free hotkeys, and 2 HUD widgets.
+- Adopt closest unlocked vehicle into convoy (`adopt_vehicle` hotkey, default: none); refuses locked cars and never overwrites occupied/faulted slots.
+- **Manage Fleet** submenu lists slots 1–6 (vehicle label, driver status `Active`/`Dead`/`Missing`/`Spawning`/`None`) and `Remove Driver` (deletes driver ped only; car stays intact).
+- 8-scenario automated fleet stress test (`test_fleet_stress`) passes inside `build\selftest.exe`.
+- Fixed 32-bit `ENTITY::GET_ENTITY_MODEL` truncation by invoking `0x6DEF2C9A2589560Cull` as `uint64_t`.
+- Live `phase1_probe.txt` verified 16/16 natives, 3/3 `game_fields`, seat indices (`-1` driver, `0..4` passengers), and `vehicles=420` pool count.
+- Self-debug probe deleted after confirming 64-bit player model key (`0x6B13B6B43F959856`), 16/16 natives, 3/3 `game_fields`, and seat `-1`.
+- One-click `scripts/verify.ps1`, `scripts/collect_trace.{ps1,bat}`, and `scripts/probe_matrix.{ps1,bat}` (P0-P8) scripts.
+- P0 extended audit verified 17 additional natives against local `natives.h` and `Kerosene/src/game.cpp`.
+
+## Known Defects and Gaps
+- `convoy::Phase1Constants` in `src/native_adapter.h` contains unverified placeholder ints pending Phase 1 live tracing.
+- `find_hostile_threats`, `is_story_lead` (Jason/Lucia model keys), and `is_protected_npc` are stubs pending live trace.
+- `play_radio_cue` is a stub pending audio asset packaging.
+- No standalone lint/format tool or per-file test runner is configured.
+
+## Next Milestones
+- Phase 1: Run ViceHook native console traces on GTA VI `v1.0.2.1` and update `Phase1Constants`.
+- Phase 2: Run Kerosene hot-reload smoke test (`Insert` / Rescan Addons) in-game.
+- Phases 3-7: Verify async spawn stress test, escort/combat behavior, state hygiene, and cross-layer QA.

@@ -5,8 +5,8 @@
 
 namespace convoy {
 
-HudWidgets::HudWidgets(ConvoyBrain& brain, INativeAdapter& adapter, ConvoyConfig& config)
-    : brain_(brain), adapter_(adapter), config_(config) {}
+HudWidgets::HudWidgets(ConvoyController& controller)
+    : controller_(controller) {}
 
 void KEROSENE_CALL HudWidgets::draw_status_cb(void* user, const KeroHudFrameV1* frame) {
     if (user && frame) static_cast<HudWidgets*>(user)->draw_status(frame);
@@ -55,8 +55,9 @@ void HudWidgets::create(const KeroseneApiV1* api) {
 
 void HudWidgets::sync_visibility(const KeroseneApiV1* api) {
     if (!api || !KEROSENE_API_HAS(api, hud_set_visible)) return;
-    if (hud_status_)  api->hud_set_visible(api->context, hud_status_,  config_.hud_status_strip_enabled ? 1 : 0);
-    if (hud_markers_) api->hud_set_visible(api->context, hud_markers_, config_.hud_world_markers_enabled ? 1 : 0);
+    const ConvoyConfig& cfg = controller_.config();
+    if (hud_status_)  api->hud_set_visible(api->context, hud_status_,  cfg.hud_status_strip_enabled ? 1 : 0);
+    if (hud_markers_) api->hud_set_visible(api->context, hud_markers_, cfg.hud_world_markers_enabled ? 1 : 0);
 }
 
 void HudWidgets::destroy(const KeroseneApiV1* api) {
@@ -67,8 +68,10 @@ void HudWidgets::destroy(const KeroseneApiV1* api) {
 }
 
 void HudWidgets::draw_status(const KeroHudFrameV1* f) {
-    if (!api_ || !config_.hud_status_strip_enabled) return;
-    if (!brain_.is_deployed() && !(f->flags & KEROSENE_FRAME_EDITING)) return;
+    if (!api_) return;
+    const HudStateView state = controller_.hud_state_view(false);
+    if (!state.status_strip_enabled) return;
+    if (!state.deployed && !(f->flags & KEROSENE_FRAME_EDITING)) return;
 
     void* c = api_->context;
     KeroBoxStyleV1 panel = {sizeof(panel)};
@@ -84,13 +87,12 @@ void HudWidgets::draw_status(const KeroHudFrameV1* f) {
 
     char header[96];
     std::snprintf(header, sizeof(header), "CONVOY  %s  |  %s",
-                  to_string(config_.formation_preset), to_string(config_.roe_posture));
+                  to_string(state.formation_preset), to_string(state.roe_posture));
     api_->draw_text(c, 12.0f, 10.0f, header, 13.0f, 0x8CC4FFFF, KEROSENE_TEXT_SHADOW);
 
     float y = 32.0f;
-    const auto& units = brain_.units();
     for (int i = 0; i < kMaxEscortSlots && y < f->height - 16.0f; ++i) {
-        const ConvoyUnit& u = units[i];
+        const HudUnitView& u = state.units[i];
         if (u.state == UnitState::Unspawned && !(f->flags & KEROSENE_FRAME_EDITING)) continue;
 
         char row[64];
@@ -109,20 +111,16 @@ void HudWidgets::draw_status(const KeroHudFrameV1* f) {
 }
 
 void HudWidgets::draw_markers(const KeroHudFrameV1* /*f*/) {
-    if (!api_ || !config_.hud_world_markers_enabled || !brain_.is_deployed()) return;
-    if (!KEROSENE_API_HAS(api_, world_to_screen)) return;
+    if (!api_ || !KEROSENE_API_HAS(api_, world_to_screen)) return;
+    const HudStateView state = controller_.hud_state_view(true);
+    if (!state.world_markers_enabled || !state.deployed) return;
 
     void* c = api_->context;
-    const auto& units = brain_.units();
     for (int i = 0; i < kMaxEscortSlots; ++i) {
-        const ConvoyUnit& u = units[i];
-        if (u.state == UnitState::Unspawned || u.state == UnitState::Spawning || u.state == UnitState::Faulted) continue;
+        const HudUnitView& u = state.units[i];
+        if (!u.has_world_pos) continue;
 
-        const EntityRef target = u.vehicle.valid() ? u.vehicle : u.crew[0];
-        if (!target.valid() || !adapter_.entity_exists(target)) continue;
-
-        const Vec3 p = adapter_.get_entity_coords(target);
-        const float world[3] = {p.x, p.y, p.z + 2.2f};
+        const float world[3] = {u.world_pos.x, u.world_pos.y, u.world_pos.z + 2.2f};
         float xy[2] = {};
         if (api_->world_to_screen(c, world, xy) != KEROSENE_OK) continue;
 

@@ -1,23 +1,13 @@
-#include "config_store.h"
+#include "preset_store.h"
+#include "file_io.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <map>
 #include <sstream>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace convoy {
 namespace {
@@ -40,6 +30,20 @@ std::string format_hex64(uint64_t v) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "0x%016" PRIX64, v);
     return std::string(buf);
+}
+
+std::string format_hex32(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%X", v);
+    return std::string(buf);
+}
+
+uint32_t parse_uint32(const std::string& s, uint32_t fallback) {
+    const std::string t = trim(s);
+    if (t.empty()) return fallback;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(t.c_str(), &end, 0);
+    return (end != t.c_str()) ? static_cast<uint32_t>(v) : fallback;
 }
 
 uint64_t parse_hex64(const std::string& s) {
@@ -71,226 +75,7 @@ bool parse_bool(const std::string& s, bool fallback) {
     return fallback;
 }
 
-#ifdef _WIN32
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
-    return w;
-}
-#endif
-
 } // namespace
-
-// ---- Enum string tables -------------------------------------------------------------------------
-
-const char* to_string(VehicleMode v) noexcept {
-    switch (v) {
-        case VehicleMode::FixedModel:  return "FixedModel";
-        case VehicleMode::MatchPlayer: return "MatchPlayer";
-        case VehicleMode::PresetClass: return "PresetClass";
-        case VehicleMode::CustomKey:   return "CustomKey";
-    }
-    return "MatchPlayer";
-}
-
-const char* to_string(SeatAssignment v) noexcept {
-    switch (v) {
-        case SeatAssignment::Auto:           return "Auto";
-        case SeatAssignment::DriverOnly:     return "DriverOnly";
-        case SeatAssignment::FrontPair:      return "FrontPair";
-        case SeatAssignment::FullVehicle:    return "FullVehicle";
-        case SeatAssignment::TurretPriority: return "TurretPriority";
-    }
-    return "Auto";
-}
-
-const char* to_string(LightsMode v) noexcept {
-    switch (v) {
-        case LightsMode::Auto:     return "Auto";
-        case LightsMode::Off:      return "Off";
-        case LightsMode::On:       return "On";
-        case LightsMode::HighBeam: return "HighBeam";
-    }
-    return "Auto";
-}
-
-const char* to_string(SirenMode v) noexcept {
-    switch (v) {
-        case SirenMode::Off:            return "Off";
-        case SirenMode::LightsOnly:     return "LightsOnly";
-        case SirenMode::LightsAndAudio: return "LightsAndAudio";
-        case SirenMode::CombatOnly:     return "CombatOnly";
-        case SirenMode::MatchPlayer:    return "MatchPlayer";
-    }
-    return "MatchPlayer";
-}
-
-const char* to_string(FormationPreset v) noexcept {
-    switch (v) {
-        case FormationPreset::ColumnTrail:    return "ColumnTrail";
-        case FormationPreset::ColumnLead:     return "ColumnLead";
-        case FormationPreset::WedgeV:         return "WedgeV";
-        case FormationPreset::FlankLeft:      return "FlankLeft";
-        case FormationPreset::FlankRight:     return "FlankRight";
-        case FormationPreset::DiamondBox:     return "DiamondBox";
-        case FormationPreset::ParallelEscort: return "ParallelEscort";
-        case FormationPreset::FreeFollow:     return "FreeFollow";
-        case FormationPreset::ParkAndHold:    return "ParkAndHold";
-        default:                              return "ColumnTrail";
-    }
-}
-
-const char* to_string(OnFootMode v) noexcept {
-    switch (v) {
-        case OnFootMode::ParkWait:           return "ParkWait";
-        case OnFootMode::FollowInVehicle:    return "FollowInVehicle";
-        case OnFootMode::DisembarkAndFollow: return "DisembarkAndFollow";
-        case OnFootMode::ParkAndGuard:       return "ParkAndGuard";
-        case OnFootMode::CircleArea:         return "CircleArea";
-    }
-    return "ParkWait";
-}
-
-const char* to_string(DriveStylePreset v) noexcept {
-    switch (v) {
-        case DriveStylePreset::LawfulTraffic:  return "LawfulTraffic";
-        case DriveStylePreset::EscortTactical: return "EscortTactical";
-        case DriveStylePreset::RushedChase:    return "RushedChase";
-        case DriveStylePreset::OffRoadDirect:  return "OffRoadDirect";
-        case DriveStylePreset::StealthFollow:  return "StealthFollow";
-        case DriveStylePreset::CustomFlags:    return "CustomFlags";
-    }
-    return "EscortTactical";
-}
-
-const char* to_string(RoePosture v) noexcept {
-    switch (v) {
-        case RoePosture::Passive:    return "Passive";
-        case RoePosture::Defensive:  return "Defensive";
-        case RoePosture::Aggressive: return "Aggressive";
-        case RoePosture::MarkedOnly: return "MarkedOnly";
-        default:                     return "Defensive";
-    }
-}
-
-const char* to_string(DisembarkPolicy v) noexcept {
-    switch (v) {
-        case DisembarkPolicy::MountedOnly:      return "MountedOnly";
-        case DisembarkPolicy::StayNearVehicle:  return "StayNearVehicle";
-        case DisembarkPolicy::FullAssault:      return "FullAssault";
-        case DisembarkPolicy::NeverLeaveDriver: return "NeverLeaveDriver";
-    }
-    return "StayNearVehicle";
-}
-
-VehicleMode parse_vehicle_mode(const std::string& s) noexcept {
-    if (s == "FixedModel")  return VehicleMode::FixedModel;
-    if (s == "PresetClass") return VehicleMode::PresetClass;
-    if (s == "CustomKey")   return VehicleMode::CustomKey;
-    return VehicleMode::MatchPlayer;
-}
-
-SeatAssignment parse_seat_assignment(const std::string& s) noexcept {
-    if (s == "DriverOnly")     return SeatAssignment::DriverOnly;
-    if (s == "FrontPair")      return SeatAssignment::FrontPair;
-    if (s == "FullVehicle")    return SeatAssignment::FullVehicle;
-    if (s == "TurretPriority") return SeatAssignment::TurretPriority;
-    return SeatAssignment::Auto;
-}
-
-LightsMode parse_lights_mode(const std::string& s) noexcept {
-    if (s == "Off")      return LightsMode::Off;
-    if (s == "On")       return LightsMode::On;
-    if (s == "HighBeam") return LightsMode::HighBeam;
-    return LightsMode::Auto;
-}
-
-SirenMode parse_siren_mode(const std::string& s) noexcept {
-    if (s == "Off")            return SirenMode::Off;
-    if (s == "LightsOnly")     return SirenMode::LightsOnly;
-    if (s == "LightsAndAudio") return SirenMode::LightsAndAudio;
-    if (s == "CombatOnly")     return SirenMode::CombatOnly;
-    return SirenMode::MatchPlayer;
-}
-
-FormationPreset parse_formation_preset(const std::string& s) noexcept {
-    if (s == "ColumnLead")     return FormationPreset::ColumnLead;
-    if (s == "WedgeV")         return FormationPreset::WedgeV;
-    if (s == "FlankLeft")      return FormationPreset::FlankLeft;
-    if (s == "FlankRight")     return FormationPreset::FlankRight;
-    if (s == "DiamondBox")     return FormationPreset::DiamondBox;
-    if (s == "ParallelEscort") return FormationPreset::ParallelEscort;
-    if (s == "FreeFollow")     return FormationPreset::FreeFollow;
-    if (s == "ParkAndHold")    return FormationPreset::ParkAndHold;
-    return FormationPreset::ColumnTrail;
-}
-
-OnFootMode parse_on_foot_mode(const std::string& s) noexcept {
-    if (s == "FollowInVehicle")    return OnFootMode::FollowInVehicle;
-    if (s == "DisembarkAndFollow") return OnFootMode::DisembarkAndFollow;
-    if (s == "ParkAndGuard")       return OnFootMode::ParkAndGuard;
-    if (s == "CircleArea")         return OnFootMode::CircleArea;
-    return OnFootMode::ParkWait;
-}
-
-DriveStylePreset parse_drive_style_preset(const std::string& s) noexcept {
-    if (s == "LawfulTraffic") return DriveStylePreset::LawfulTraffic;
-    if (s == "RushedChase")   return DriveStylePreset::RushedChase;
-    if (s == "OffRoadDirect") return DriveStylePreset::OffRoadDirect;
-    if (s == "StealthFollow") return DriveStylePreset::StealthFollow;
-    if (s == "CustomFlags")   return DriveStylePreset::CustomFlags;
-    return DriveStylePreset::EscortTactical;
-}
-
-RoePosture parse_roe_posture(const std::string& s) noexcept {
-    if (s == "Passive")    return RoePosture::Passive;
-    if (s == "Aggressive") return RoePosture::Aggressive;
-    if (s == "MarkedOnly") return RoePosture::MarkedOnly;
-    return RoePosture::Defensive;
-}
-
-DisembarkPolicy parse_disembark_policy(const std::string& s) noexcept {
-    if (s == "MountedOnly")      return DisembarkPolicy::MountedOnly;
-    if (s == "FullAssault")      return DisembarkPolicy::FullAssault;
-    if (s == "NeverLeaveDriver") return DisembarkPolicy::NeverLeaveDriver;
-    return DisembarkPolicy::StayNearVehicle;
-}
-
-// ---- File I/O -----------------------------------------------------------------------------------
-
-bool write_file_atomic(const std::string& path, const std::string& content) {
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-        out.flush();
-        if (!out) return false;
-    }
-#ifdef _WIN32
-    const std::wstring wtmp = utf8_to_wide(tmp);
-    const std::wstring wdst = utf8_to_wide(path);
-    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(wtmp.c_str());
-        return false;
-    }
-    return true;
-#else
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
-#endif
-}
-
-bool read_file_text(const std::string& path, std::string& out) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    out = ss.str();
-    return true;
-}
 
 // ---- Presets INI --------------------------------------------------------------------------------
 
@@ -312,6 +97,9 @@ std::string serialize_presets_ini(const std::vector<NamedPreset>& presets) {
         os << "dynamic_narrow_collapse=" << (c.dynamic_narrow_collapse ? 1 : 0) << "\n";
         os << "no_roads_distance_m=" << c.no_roads_distance_m << "\n";
         os << "drive_style_preset=" << to_string(c.drive_style_preset) << "\n";
+        os << "driving_style=" << format_hex32(c.driving_style) << "\n";
+        os << "chase_follow_flags=" << format_hex32(c.chase_follow_flags) << "\n";
+        os << "chase_ideal_distance_m=" << c.chase_ideal_distance_m << "\n";
         os << "drive_style_raw_int=" << c.drive_style_raw_int << "\n";
         os << "base_cruise_speed_mps=" << c.base_cruise_speed_mps << "\n";
         os << "max_catchup_speed_mps=" << c.max_catchup_speed_mps << "\n";
@@ -319,6 +107,7 @@ std::string serialize_presets_ini(const std::vector<NamedPreset>& presets) {
         os << "limit_when_inactive=" << (c.limit_when_inactive ? 1 : 0) << "\n";
         os << "driver_ability=" << c.driver_ability << "\n";
         os << "driver_aggressiveness=" << c.driver_aggressiveness << "\n";
+        os << "trace_driving_calls=" << (c.trace_driving_calls ? 1 : 0) << "\n";
         os << "roe_posture=" << to_string(c.roe_posture) << "\n";
         os << "all_guards_engage=" << (c.all_guards_engage ? 1 : 0) << "\n";
         os << "friendly_fire=" << (c.friendly_fire ? 1 : 0) << "\n";
@@ -455,13 +244,17 @@ bool parse_presets_ini(const std::string& text, std::vector<NamedPreset>& out) {
             else if (key == "dynamic_narrow_collapse") c.dynamic_narrow_collapse = parse_bool(val, c.dynamic_narrow_collapse);
             else if (key == "no_roads_distance_m") c.no_roads_distance_m = parse_float(val, c.no_roads_distance_m);
             else if (key == "drive_style_preset") c.drive_style_preset = parse_drive_style_preset(val);
+            else if (key == "driving_style") c.driving_style = parse_uint32(val, c.driving_style);
+            else if (key == "chase_follow_flags") c.chase_follow_flags = parse_uint32(val, c.chase_follow_flags);
+            else if (key == "chase_ideal_distance_m") c.chase_ideal_distance_m = std::max(0.0f, parse_float(val, c.chase_ideal_distance_m));
             else if (key == "drive_style_raw_int") c.drive_style_raw_int = parse_int(val, c.drive_style_raw_int);
             else if (key == "base_cruise_speed_mps") c.base_cruise_speed_mps = parse_float(val, c.base_cruise_speed_mps);
             else if (key == "max_catchup_speed_mps") c.max_catchup_speed_mps = parse_float(val, c.max_catchup_speed_mps);
             else if (key == "match_leader_speed") c.match_leader_speed = parse_bool(val, c.match_leader_speed);
             else if (key == "limit_when_inactive") c.limit_when_inactive = parse_bool(val, c.limit_when_inactive);
             else if (key == "driver_ability") c.driver_ability = parse_float(val, c.driver_ability);
-            else if (key == "driver_aggressiveness") c.driver_aggressiveness = parse_float(val, c.driver_aggressiveness);
+            else if (key == "driver_aggressiveness") c.driver_aggressiveness = std::max(0.0f, std::min(1.0f, parse_float(val, c.driver_aggressiveness)));
+            else if (key == "trace_driving_calls") c.trace_driving_calls = parse_bool(val, c.trace_driving_calls);
             else if (key == "roe_posture") c.roe_posture = parse_roe_posture(val);
             else if (key == "all_guards_engage") c.all_guards_engage = parse_bool(val, c.all_guards_engage);
             else if (key == "friendly_fire") c.friendly_fire = parse_bool(val, c.friendly_fire);
@@ -547,41 +340,6 @@ bool parse_posts_ini(const std::string& text, std::vector<GuardPostConfig>& out)
     return true;
 }
 
-// ---- Custom Catalog Loader (vehicles.txt / peds.txt) --------------------------------------------
-
-size_t parse_custom_catalog_txt(const std::string& text, std::vector<CustomCatalogEntry>& out) {
-    out.clear();
-    std::map<std::string, size_t> count_by_cat;
-    std::istringstream is(text);
-    std::string line;
-    while (std::getline(is, line)) {
-        const std::string s = strip_comment(line);
-        if (s.empty() || s.front() == '#') continue;
-
-        const size_t p1 = s.find('|');
-        if (p1 == std::string::npos) continue;
-        const size_t p2 = s.find('|', p1 + 1);
-
-        CustomCatalogEntry e;
-        e.category = trim(s.substr(0, p1));
-        if (e.category.empty()) e.category = "Other";
-        if (p2 == std::string::npos) {
-            e.model_name = trim(s.substr(p1 + 1));
-            e.key = 0;
-        } else {
-            e.model_name = trim(s.substr(p1 + 1, p2 - p1 - 1));
-            e.key = parse_hex64(s.substr(p2 + 1));
-        }
-        if (e.model_name.empty()) continue;
-
-        size_t& cat_count = count_by_cat[e.category];
-        if (cat_count >= kMaxCustomEntries) continue;
-        ++cat_count;
-        out.push_back(std::move(e));
-    }
-    return out.size();
-}
-
 bool load_presets_file(const std::string& path, std::vector<NamedPreset>& out) {
     std::string text;
     if (!read_file_text(path, text)) return false;
@@ -600,30 +358,6 @@ bool load_posts_file(const std::string& path, std::vector<GuardPostConfig>& out)
 
 bool save_posts_file(const std::string& path, const std::vector<GuardPostConfig>& posts) {
     return write_file_atomic(path, serialize_posts_ini(posts));
-}
-
-const char* localize(const char* key) noexcept {
-    if (!key) return "";
-    // Baseline English lookup; extend with locale tables when loading Kerosene language packs.
-    struct Entry { const char* k; const char* v; };
-    static constexpr Entry kEn[] = {
-        {"convoy.title",      "Convoy & Escort"},
-        {"convoy.deploy",     "Deploy Convoy"},
-        {"convoy.dismiss",    "Dismiss Convoy"},
-        {"convoy.regroup",    "Emergency Regroup"},
-        {"convoy.formation",  "Formation"},
-        {"convoy.driving",    "Driving AI"},
-        {"convoy.combat",     "Combat & ROE"},
-        {"convoy.survive",    "Survivability & Hygiene"},
-        {"convoy.hud",        "HUD & Audio"},
-        {"convoy.hotkeys",    "Hotkeys & Orders"},
-        {"convoy.debug",      "Advanced / Debug"},
-        {"convoy.reset_all",  "Reset & Revert All Flags"},
-    };
-    for (const auto& e : kEn) {
-        if (std::strcmp(e.k, key) == 0) return e.v;
-    }
-    return key;
 }
 
 } // namespace convoy
