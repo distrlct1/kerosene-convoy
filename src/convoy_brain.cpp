@@ -1,6 +1,8 @@
 #include "convoy_brain.h"
 #include "convoy_math.h"
 
+#include <algorithm>
+
 namespace convoy {
 namespace {
 
@@ -18,7 +20,12 @@ ConvoyBrain::ConvoyBrain(INativeAdapter& adapter, Diagnostics& diag, ConvoyConfi
     , driving_(adapter_, config_, trace_)
     , combat_(adapter_, diag_, config_, trace_, driving_)
     , fleet_(adapter_, diag_, config_, spawner_, trace_, driving_) {
-    for (int i = 0; i < kMaxEscortSlots; ++i) {
+    const int initial_slots = std::max(kDefaultFleetSlots, static_cast<int>(config_.slots.size()));
+    if (static_cast<int>(config_.slots.size()) < initial_slots) {
+        config_.slots.resize(static_cast<size_t>(initial_slots));
+    }
+    units_.resize(static_cast<size_t>(initial_slots));
+    for (int i = 0; i < initial_slots; ++i) {
         units_[i].slot_index = i;
     }
 }
@@ -45,6 +52,7 @@ void ConvoyBrain::dismiss_all(double now_s) {
 }
 
 void ConvoyBrain::reset_all(double now_s) {
+    fleet_holding_ = false;
     combat_.clear_marked_target();
     fleet_.reset_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
         transition(u, next, t);
@@ -63,10 +71,44 @@ void ConvoyBrain::emergency_regroup(double now_s) {
     diag_.log(LogLevel::Info, now_s, "Emergency regroup ordered.");
 }
 
-AdoptResult ConvoyBrain::adopt_closest_vehicle(double now_s, int* out_slot_index) {
+int ConvoyBrain::expand_fleet_slots(int add_count) {
+    if (add_count <= 0) return fleet_capacity();
+    const int cur = static_cast<int>(units_.size());
+    const int next = std::min(kMaxMenuFleetSlots, cur + add_count);
+    if (next <= cur) return cur;
+
+    config_.slots.resize(static_cast<size_t>(next));
+    units_.resize(static_cast<size_t>(next));
+    for (int i = cur; i < next; ++i) {
+        units_[i].slot_index = i;
+        config_.slots[i].crew_count = 1;
+    }
+    return next;
+}
+
+TargetVehicleView ConvoyBrain::inspect_target_vehicle(bool include_world_pos) const {
+    return fleet_.inspect_target_vehicle(units_, include_world_pos);
+}
+
+AdoptResult ConvoyBrain::adopt_closest_vehicle(double now_s, int* out_slot_index, std::string* out_vehicle_label) {
     return fleet_.adopt_closest_vehicle(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
         transition(u, next, t);
-    }, out_slot_index);
+    }, out_slot_index, out_vehicle_label);
+}
+
+void ConvoyBrain::set_fleet_hold(bool hold) {
+    fleet_holding_ = hold;
+    for (auto& u : units_) {
+        if (u.state == UnitState::Unspawned || u.state == UnitState::Faulted) continue;
+        u.is_holding_stay = hold;
+        if (hold) {
+            driving_.stop_companion_chase(u, last_now_s_);
+        }
+    }
+}
+
+void ConvoyBrain::apply_follow_distance() {
+    driving_.update_companion_chase_distance(units_);
 }
 
 DriverStatus ConvoyBrain::get_driver_status(int slot_index) const {
@@ -130,7 +172,7 @@ void ConvoyBrain::on_load_or_respawn(double now_s) {
 }
 
 bool ConvoyBrain::try_get_unit_marker_pos(int slot_index, Vec3& out_pos) const {
-    if (slot_index < 0 || slot_index >= kMaxEscortSlots) return false;
+    if (slot_index < 0 || slot_index >= static_cast<int>(units_.size())) return false;
     const ConvoyUnit& u = units_[slot_index];
     if (u.state == UnitState::Unspawned || u.state == UnitState::Spawning || u.state == UnitState::Faulted) {
         return false;
@@ -144,6 +186,7 @@ bool ConvoyBrain::try_get_unit_marker_pos(int slot_index, Vec3& out_pos) const {
 }
 
 void ConvoyBrain::tick(double dt_s, double now_s) {
+    if (now_s > last_now_s_) last_now_s_ = now_s;
     fleet_.advance_clock(now_s);
     if (now_s < stabilized_after_s_) return;
 
@@ -160,12 +203,15 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
     if (!player.valid || !player.alive) return;
 
     // 2. Round-robin tick one active unit per frame to stay well inside 5 ms Kerosene callback budget
-    for (int attempt = 0; attempt < kMaxEscortSlots; ++attempt) {
-        const int idx = (rr_cursor_ + attempt) % kMaxEscortSlots;
+    const int cap = static_cast<int>(units_.size());
+    if (cap <= 0) return;
+    if (rr_cursor_ >= cap) rr_cursor_ = 0;
+    for (int attempt = 0; attempt < cap; ++attempt) {
+        const int idx = (rr_cursor_ + attempt) % cap;
         ConvoyUnit& u = units_[idx];
         if (u.state == UnitState::Unspawned || u.state == UnitState::Faulted) continue;
         tick_unit(u, player, dt_s, now_s);
-        rr_cursor_ = (idx + 1) % kMaxEscortSlots;
+        rr_cursor_ = (idx + 1) % cap;
         break;
     }
 }

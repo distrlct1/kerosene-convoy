@@ -74,7 +74,7 @@ int DrivingController::resolve_escort_mode(int slot_index) const noexcept {
 EntityRef DrivingController::resolve_escort_target(
     int slot_index,
     const PlayerSnapshot& player,
-    const std::array<ConvoyUnit, kMaxEscortSlots>& units) const {
+    const std::vector<ConvoyUnit>& units) const {
 
     if (!player.in_vehicle || !player.vehicle.valid()) {
         return player.ped;
@@ -99,7 +99,7 @@ EntityRef DrivingController::resolve_escort_target(
 EntityRef DrivingController::resolve_follow_target_ped(
     int slot_index,
     const PlayerSnapshot& player,
-    const std::array<ConvoyUnit, kMaxEscortSlots>& units) const {
+    const std::vector<ConvoyUnit>& units) const {
 
     if (slot_index > 0) {
         for (int j = slot_index - 1; j >= 0; --j) {
@@ -117,13 +117,27 @@ EntityRef DrivingController::resolve_follow_target_ped(
     return player.ped;
 }
 
-void DrivingController::stop_companion_chase(ConvoyUnit& u) {
+void DrivingController::stop_companion_chase(ConvoyUnit& u, double now_s) {
+    if (u.crew[0].valid()) {
+        adapter_.clear_ped_tasks(u.crew[0]);
+    }
+    if (u.vehicle.valid()) {
+        adapter_.clear_vehicle_tasks(u.vehicle);
+    }
     if (u.veh_racing_applied && u.vehicle.valid()) {
         adapter_.set_vehicle_is_racing(u.vehicle, false);
         u.veh_racing_applied = false;
     }
-    if (u.active_drive_kind == ActiveDriveKind::CompanionChase && u.crew[0].valid()) {
-        adapter_.clear_ped_tasks(u.crew[0]);
+    reset_drive_tracking(u, now_s);
+}
+
+void DrivingController::update_companion_chase_distance(std::vector<ConvoyUnit>& units) {
+    if (config_.min_distance_m <= 0.0f) return;
+    for (auto& u : units) {
+        if (u.state == UnitState::Escorting && !u.is_holding_stay &&
+            u.active_drive_kind == ActiveDriveKind::CompanionChase && u.crew[0].valid()) {
+            adapter_.set_chase_ideal_pursuit_distance(u.crew[0], config_.min_distance_m);
+        }
     }
 }
 
@@ -140,7 +154,7 @@ bool DrivingController::is_drive_task_ended(const ConvoyUnit& u) const {
 void DrivingController::refresh_vehicle_escort(
     ConvoyUnit& u,
     const PlayerSnapshot& player,
-    const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    const std::vector<ConvoyUnit>& units,
     double now_s) {
 
     const EntityRef driver = u.crew[0];
@@ -167,7 +181,7 @@ void DrivingController::refresh_vehicle_escort(
 
         if (need_dispatch) {
             adapter_.task_vehicle_companion_follow(
-                driver, u.vehicle, target_ped, chase_flags, config_.chase_ideal_distance_m);
+                driver, u.vehicle, target_ped, chase_flags, config_.min_distance_m);
             u.veh_racing_applied = true;
             u.active_drive_kind = ActiveDriveKind::CompanionChase;
             u.active_drive_target = target_ped;
@@ -268,12 +282,13 @@ void DrivingController::refresh_vehicle_escort(
 
 void DrivingController::relink_downstream_slots(
     int removed_slot,
-    std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    std::vector<ConvoyUnit>& units,
     double now_s) {
 
     const PlayerSnapshot player = adapter_.query_player();
     if (!player.valid || !player.alive) return;
-    for (int i = removed_slot + 1; i < kMaxEscortSlots; ++i) {
+    const int cap = static_cast<int>(units.size());
+    for (int i = removed_slot + 1; i < cap; ++i) {
         if (units[i].state == UnitState::Escorting && units[i].crew[0].valid() && units[i].vehicle.valid()) {
             refresh_vehicle_escort(units[i], player, units, now_s);
         }
@@ -283,7 +298,7 @@ void DrivingController::relink_downstream_slots(
 void DrivingController::tick_escorting(
     ConvoyUnit& u,
     const PlayerSnapshot& player,
-    const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    const std::vector<ConvoyUnit>& units,
     const Vec3& unit_pos,
     bool has_threat,
     double dt_s,
@@ -295,7 +310,7 @@ void DrivingController::tick_escorting(
         return;
     }
     if (!player.in_vehicle) {
-        stop_companion_chase(u);
+        stop_companion_chase(u, now_s);
         transition(u, UnitState::FollowingOnFoot, now_s);
         return;
     }
@@ -405,7 +420,7 @@ void DrivingController::tick_catchup_warp(
     const TransitionFn& transition) {
 
     const Vec3 local_off = compute_formation_offset_rad(
-        config_.formation_preset, u.slot_index, clamp_val(config_.escort_vehicle_count, 1, kMaxEscortSlots),
+        config_.formation_preset, u.slot_index, clamp_val(config_.escort_vehicle_count, 1, kMaxMenuFleetSlots),
         config_.spawn_distance_m, config_.lateral_offset_m,
         config_.dynamic_narrow_collapse, player.speed_mps, false);
     Vec3 dest = local_to_world_rad(player.position, player.heading_rad, local_off);

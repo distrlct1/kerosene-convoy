@@ -58,6 +58,7 @@ public:
                                      float speed_mps, uint32_t driving_style, float stop_radius_m) override;
     void task_vehicle_companion_follow(const EntityRef& driver, const EntityRef& veh, const EntityRef& target_ped,
                                        uint32_t chase_flags, float ideal_distance_m) override;
+    void set_chase_ideal_pursuit_distance(const EntityRef& driver, float distance_m) override;
     void task_vehicle_drive_waypoint(const EntityRef& veh, int pace_mode, const Vec3& dest,
                                      float speed_mps, uint32_t driving_style) override;
     void task_vehicle_chase(const EntityRef& driver, const EntityRef& target_ent) override;
@@ -66,6 +67,7 @@ public:
                                 float move_speed, float stop_dist_m) override;
     void task_guard_position(const EntityRef& ped, float radius_m, float heading_rad) override;
     void clear_ped_tasks(const EntityRef& ped) override;
+    void clear_vehicle_tasks(const EntityRef& veh) override;
 
     void set_drive_cruise_speed(const EntityRef& ped, float speed_mps) override;
     void set_drive_task_max_cruise_speed(const EntityRef& ped, float speed_mps) override;

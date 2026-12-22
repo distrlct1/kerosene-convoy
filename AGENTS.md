@@ -7,11 +7,14 @@ Keep callbacks under 5 ms, follow clean-room MIT boundaries, and avoid modifying
 Current version: v0.0.1.
 
 ## Engineering Ownership
-1. The user defines desired in-game behavior, not technical implementation. Act as the lead engineer and reverse-engineer.
-2. NEVER guess undocumented native flags, driving styles, or task mechanics when live tracing or SDK inspection can reveal Rockstar's actual calls.
-3. Before writing or updating game AI code, verify whether the behavior already exists in GTA VI. If yes, capture and decode the game's real native calls first.
-4. When a live in-game capture is needed, create the exact automated trace setup (such as `ViceConsole.run`) and give the user a short plain-English action list.
-5. Push back directly if a requested approach is a dead end or if a better native mechanic exists.
+1. User role: The user is a non-programmer who directs the app, states high-level goals, and reports bugs or misbehavior.
+2. Agent role: Own all coding, debugging, reverse-engineering, and diagnostic data collection.
+3. Zero user debugging: NEVER ask the user to debug, copy log handles/IDs, edit `ViceConsole.run`, or Run console probes—even if docs mention console tools.
+4. Automate first: Default to automated scripts (`selftest.exe`, capture scripts, or built-in mod logging) to collect debug data.
+5. Manual test limit: Ask the user to Run a live test ONLY when scripts cannot observe UI or visual feel. State why in one sentence and limit steps to normal player actions.
+6. NEVER guess undocumented native flags, driving styles, or task mechanics when live traces or SDK reads reveal Rockstar's real calls.
+7. Before you Create or Update game AI code, Verify whether GTA VI has the behavior and decode its real native calls first.
+8. Push back directly if a requested approach is a dead end or if a better native mechanic exists.
 
 ## Commands (Harness Entry Points)
 - Build: `cmd /c build.bat`

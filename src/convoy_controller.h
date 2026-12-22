@@ -2,9 +2,9 @@
 
 #include "convoy_types.h"
 
-#include <array>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace convoy {
 
@@ -30,11 +30,14 @@ struct HudUnitView {
 
 struct HudStateView {
     bool deployed = false;
+    int fleet_capacity = kDefaultFleetSlots;
+    bool fleet_holding = false;
     FormationPreset formation_preset = FormationPreset::ColumnTrail;
-    RoePosture roe_posture = RoePosture::Defensive;
+    RoePosture roe_posture = RoePosture::Passive;
     bool status_strip_enabled = true;
     bool world_markers_enabled = true;
-    std::array<HudUnitView, kMaxEscortSlots> units{};
+    TargetVehicleView target_vehicle;
+    std::vector<HudUnitView> units;
 };
 
 struct AdoptActionResult {
@@ -57,17 +60,26 @@ public:
     // Read-only state snapshots
     const ConvoyConfig& config() const noexcept { return config_; }
     bool is_deployed() const noexcept;
+    int fleet_capacity() const noexcept;
     int active_unit_count() const noexcept;
     int active_guard_count() const noexcept;
     FleetSlotView fleet_slot_view(int slot_index) const;
+    TargetVehicleView target_vehicle_view(bool include_world_pos = false) const;
     HudStateView hud_state_view(bool include_world_positions) const;
 
     // High-level user actions
     void deploy();
     bool dismiss_and_reset();
     void emergency_regroup();
+    int expand_fleet_slots(int add_count = kFleetExpandStep);
     AdoptActionResult adopt_closest_vehicle();
     bool remove_driver(int slot_index);
+    void set_fleet_hold(bool hold);
+    bool is_fleet_holding() const noexcept;
+    void set_protect_escort_cars(bool enabled);
+    bool protect_escort_cars() const noexcept;
+    void set_hud_enabled(bool enabled);
+    bool hud_enabled() const noexcept;
     FormationPreset cycle_formation();
     RoePosture cycle_roe();
     void order_stay_follow_toggle();

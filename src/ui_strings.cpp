@@ -49,7 +49,7 @@ std::string truncate_ui_label(const std::string& text, size_t max_chars) {
 void format_fleet_slot_row(
     bool has_vehicle,
     const std::string& vehicle_label,
-    const std::string& driver_label,
+    const std::string& /*driver_label*/,
     DriverStatus status,
     char* out,
     uint32_t cap) {
@@ -59,40 +59,66 @@ void format_fleet_slot_row(
         std::snprintf(out, cap, "Empty");
         return;
     }
-    const std::string v = truncate_ui_label(vehicle_label.empty() ? "Unknown Veh" : vehicle_label, 18);
-    const std::string d = truncate_ui_label(driver_label.empty() ? "Driver" : driver_label, 12);
-    std::snprintf(out, cap, "%s | %s (%s)", v.c_str(), d.c_str(), driver_status_text(status));
+    const std::string v = truncate_ui_label(vehicle_label.empty() ? "Car" : vehicle_label, 24);
+    std::snprintf(out, cap, "%s - %s", v.c_str(), driver_status_text(status));
+}
+
+void format_target_preview(
+    const TargetVehicleView& view,
+    char* out,
+    uint32_t cap) {
+
+    if (!out || cap == 0) return;
+    const std::string lbl = truncate_ui_label(view.vehicle_label.empty() ? "Car" : view.vehicle_label, 22);
+    switch (view.status) {
+        case TargetVehicleStatus::Ready:
+            std::snprintf(out, cap, "%s (Ready)", lbl.c_str());
+            break;
+        case TargetVehicleStatus::Locked:
+            std::snprintf(out, cap, "%s (Locked)", lbl.c_str());
+            break;
+        case TargetVehicleStatus::AlreadyInFleet:
+            std::snprintf(out, cap, "%s (Slot %d)", lbl.c_str(), view.existing_slot_index + 1);
+            break;
+        case TargetVehicleStatus::NotDriveable:
+            std::snprintf(out, cap, "%s (Damaged)", lbl.c_str());
+            break;
+        case TargetVehicleStatus::None:
+        default:
+            std::snprintf(out, cap, "None nearby");
+            break;
+    }
 }
 
 void format_adopt_feedback(
     AdoptResult result,
     int slot_index,
+    int fleet_capacity,
     const std::string& vehicle_label,
     char* out,
     uint32_t cap) {
 
     if (!out || cap == 0) return;
+    const std::string lbl = truncate_ui_label(vehicle_label.empty() ? "car" : vehicle_label, 24);
     switch (result) {
-        case AdoptResult::Adopted: {
-            const std::string lbl = truncate_ui_label(vehicle_label.empty() ? "Unknown Veh" : vehicle_label, 24);
-            std::snprintf(out, cap, "Assigning driver to Slot %d (%s)...", slot_index + 1, lbl.c_str());
+        case AdoptResult::Adopted:
+            std::snprintf(out, cap, "Driver added to Slot %d: %s.", slot_index + 1, lbl.c_str());
             break;
-        }
         case AdoptResult::NoVehicleInView:
-            std::snprintf(out, cap, "No nearby vehicle found");
+            std::snprintf(out, cap, "No car found nearby. Look at a car and try again.");
             break;
         case AdoptResult::AlreadyInConvoy:
-            std::snprintf(out, cap, "Vehicle already in convoy");
+            std::snprintf(out, cap, "%s is already in Slot %d.", lbl.c_str(), slot_index + 1);
             break;
         case AdoptResult::ConvoyFull:
-            std::snprintf(out, cap, "Convoy is full (%d/%d)", kMaxEscortSlots, kMaxEscortSlots);
+            std::snprintf(out, cap, "Fleet is full (%d/%d). Add 5 Slots in Manage Fleet.", fleet_capacity, fleet_capacity);
             break;
         case AdoptResult::VehicleLocked:
-            std::snprintf(out, cap, "Car is locked. Driver not assigned.");
+            std::snprintf(out, cap, "Can't assign %s - car is locked.", lbl.c_str());
             break;
         case AdoptResult::NotDriveable:
         default:
-            std::snprintf(out, cap, "Vehicle is not driveable");
+            std::snprintf(out, cap, "Can't assign %s - car is wrecked or undriveable.", lbl.c_str());
             break;
     }
 }

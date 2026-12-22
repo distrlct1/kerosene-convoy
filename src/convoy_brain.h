@@ -10,10 +10,10 @@
 #include "native_adapter.h"
 #include "spawn_manager.h"
 
-#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace convoy {
 
@@ -26,9 +26,15 @@ public:
     void dismiss_all(double now_s);
     void reset_all(double now_s);
     void emergency_regroup(double now_s);
-    AdoptResult adopt_closest_vehicle(double now_s, int* out_slot_index = nullptr);
+    int fleet_capacity() const noexcept { return static_cast<int>(units_.size()); }
+    int expand_fleet_slots(int add_count = kFleetExpandStep);
+    TargetVehicleView inspect_target_vehicle(bool include_world_pos = false) const;
+    AdoptResult adopt_closest_vehicle(double now_s, int* out_slot_index = nullptr, std::string* out_vehicle_label = nullptr);
     DriverStatus get_driver_status(int slot_index) const;
     bool remove_driver(int slot_index, double now_s);
+    void set_fleet_hold(bool hold);
+    void apply_follow_distance();
+    bool is_fleet_holding() const noexcept { return fleet_holding_; }
 
     // Contextual orders (§6.6)
     FormationPreset cycle_formation();
@@ -54,7 +60,7 @@ public:
     void tick(double dt_s, double now_s);
 
     // Read-only state queries (used by ConvoyController & tests)
-    const std::array<ConvoyUnit, kMaxEscortSlots>& units() const noexcept { return units_; }
+    const std::vector<ConvoyUnit>& units() const noexcept { return units_; }
     const ConvoyUnit& unit(int i) const noexcept { return units_[i]; }
     bool try_get_unit_marker_pos(int slot_index, Vec3& out_pos) const;
     ConvoyConfig& config() noexcept { return config_; }
@@ -77,8 +83,10 @@ private:
     DrivingController driving_;
     CombatController combat_;
     FleetManager fleet_;
-    std::array<ConvoyUnit, kMaxEscortSlots> units_{};
+    std::vector<ConvoyUnit> units_;
     int rr_cursor_ = 0;
+    bool fleet_holding_ = false;
+    double last_now_s_ = 0.0;
     double stabilized_after_s_ = 0.0;
     double last_save_or_load_s_ = -100.0;
 };

@@ -20,6 +20,10 @@ bool ConvoyController::is_deployed() const noexcept {
     return brain_.is_deployed();
 }
 
+int ConvoyController::fleet_capacity() const noexcept {
+    return brain_.fleet_capacity();
+}
+
 int ConvoyController::active_unit_count() const noexcept {
     return brain_.active_unit_count();
 }
@@ -31,7 +35,7 @@ int ConvoyController::active_guard_count() const noexcept {
 FleetSlotView ConvoyController::fleet_slot_view(int slot_index) const {
     FleetSlotView view;
     view.slot_index = slot_index;
-    if (slot_index < 0 || slot_index >= kMaxEscortSlots) return view;
+    if (slot_index < 0 || slot_index >= brain_.fleet_capacity()) return view;
     const ConvoyUnit& u = brain_.unit(slot_index);
     view.state = u.state;
     view.has_vehicle = u.vehicle.valid();
@@ -41,15 +45,26 @@ FleetSlotView ConvoyController::fleet_slot_view(int slot_index) const {
     return view;
 }
 
+TargetVehicleView ConvoyController::target_vehicle_view(bool include_world_pos) const {
+    return brain_.inspect_target_vehicle(include_world_pos);
+}
+
 HudStateView ConvoyController::hud_state_view(bool include_world_positions) const {
     HudStateView view;
+    const int cap = brain_.fleet_capacity();
     view.deployed = brain_.is_deployed();
+    view.fleet_capacity = cap;
+    view.fleet_holding = brain_.is_fleet_holding();
     view.formation_preset = config_.formation_preset;
     view.roe_posture = config_.roe_posture;
     view.status_strip_enabled = config_.hud_status_strip_enabled;
     view.world_markers_enabled = config_.hud_world_markers_enabled;
+    if (include_world_positions && view.world_markers_enabled) {
+        view.target_vehicle = brain_.inspect_target_vehicle(true);
+    }
 
-    for (int i = 0; i < kMaxEscortSlots; ++i) {
+    view.units.resize(static_cast<size_t>(cap));
+    for (int i = 0; i < cap; ++i) {
         const ConvoyUnit& u = brain_.unit(i);
         HudUnitView& hv = view.units[i];
         hv.slot_index = i;
@@ -81,12 +96,17 @@ void ConvoyController::emergency_regroup() {
     brain_.emergency_regroup(0.0);
 }
 
+int ConvoyController::expand_fleet_slots(int add_count) {
+    return brain_.expand_fleet_slots(add_count);
+}
+
 AdoptActionResult ConvoyController::adopt_closest_vehicle() {
     AdoptActionResult out;
     int slot = -1;
-    out.result = brain_.adopt_closest_vehicle(0.0, &slot);
+    out.result = brain_.adopt_closest_vehicle(0.0, &slot, &out.vehicle_label);
     out.slot_index = slot;
-    if (out.result == AdoptResult::Adopted && slot >= 0 && slot < kMaxEscortSlots) {
+    if (out.vehicle_label.empty() && out.result == AdoptResult::Adopted &&
+        slot >= 0 && slot < brain_.fleet_capacity()) {
         out.vehicle_label = brain_.unit(slot).vehicle_label;
     }
     return out;
@@ -94,6 +114,37 @@ AdoptActionResult ConvoyController::adopt_closest_vehicle() {
 
 bool ConvoyController::remove_driver(int slot_index) {
     return brain_.remove_driver(slot_index, 0.0);
+}
+
+void ConvoyController::set_fleet_hold(bool hold) {
+    brain_.set_fleet_hold(hold);
+}
+
+bool ConvoyController::is_fleet_holding() const noexcept {
+    return brain_.is_fleet_holding();
+}
+
+void ConvoyController::set_protect_escort_cars(bool enabled) {
+    config_.veh_bulletproof_tires = enabled;
+    config_.veh_auto_repair = enabled;
+    config_.ped_no_knockoff = enabled;
+    brain_.sync_live_config();
+}
+
+bool ConvoyController::protect_escort_cars() const noexcept {
+    return config_.veh_bulletproof_tires || config_.veh_auto_repair || config_.ped_no_knockoff;
+}
+
+void ConvoyController::set_hud_enabled(bool enabled) {
+    config_.hud_status_strip_enabled = enabled;
+    config_.hud_world_markers_enabled = enabled;
+    config_.hud_map_blips_enabled = enabled;
+    brain_.sync_live_config();
+    if (hud_visibility_cb_) hud_visibility_cb_();
+}
+
+bool ConvoyController::hud_enabled() const noexcept {
+    return config_.hud_status_strip_enabled || config_.hud_world_markers_enabled || config_.hud_map_blips_enabled;
 }
 
 FormationPreset ConvoyController::cycle_formation() {
@@ -132,7 +183,10 @@ void ConvoyController::set_escort_vehicle_count(int count) { config_.escort_vehi
 void ConvoyController::set_total_guard_cap(int cap) { config_.total_guard_cap = cap; }
 void ConvoyController::set_formation_preset(FormationPreset preset) { config_.formation_preset = preset; }
 void ConvoyController::set_on_foot_mode(OnFootMode mode) { config_.on_foot_mode = mode; }
-void ConvoyController::set_min_distance_m(float value) { config_.min_distance_m = value; }
+void ConvoyController::set_min_distance_m(float value) {
+    config_.min_distance_m = value;
+    brain_.apply_follow_distance();
+}
 void ConvoyController::set_lateral_offset_m(float value) { config_.lateral_offset_m = value; }
 void ConvoyController::set_dynamic_narrow_collapse(bool enabled) { config_.dynamic_narrow_collapse = enabled; }
 void ConvoyController::set_ped_sprint_dist_m(float value) { config_.ped_sprint_dist_m = value; }

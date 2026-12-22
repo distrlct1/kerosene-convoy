@@ -6,8 +6,8 @@
 #include "driving_trace.h"
 #include "native_adapter.h"
 
-#include <array>
 #include <functional>
+#include <vector>
 
 namespace convoy {
 
@@ -29,7 +29,7 @@ public:
     void refresh_follow_on_foot(
         ConvoyUnit& u,
         const PlayerSnapshot& player,
-        const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        const std::vector<ConvoyUnit>& units,
         double now_s);
 
     void refresh_combat(
@@ -60,10 +60,10 @@ public:
         double now_s,
         const TransitionFn& transition);
 
-    void order_stay_follow_toggle(std::array<ConvoyUnit, kMaxEscortSlots>& units);
-    void order_holster_toggle(std::array<ConvoyUnit, kMaxEscortSlots>& units);
-    void order_post_at_player(std::array<ConvoyUnit, kMaxEscortSlots>& units);
-    void order_takedown_aimed(std::array<ConvoyUnit, kMaxEscortSlots>& units);
+    void order_stay_follow_toggle(std::vector<ConvoyUnit>& units);
+    void order_holster_toggle(std::vector<ConvoyUnit>& units);
+    void order_post_at_player(std::vector<ConvoyUnit>& units);
+    void order_takedown_aimed(std::vector<ConvoyUnit>& units);
 
 private:
     INativeAdapter& adapter_;

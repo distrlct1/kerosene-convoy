@@ -349,6 +349,11 @@ void ViceHookNativeAdapter::task_vehicle_companion_follow(
     hygiene_.set_vehicle_is_racing(veh, true);
 }
 
+void ViceHookNativeAdapter::set_chase_ideal_pursuit_distance(const EntityRef& driver, float distance_m) {
+    if (!driver.valid() || distance_m <= 0.0f) return;
+    TASK::SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE(to_vh(driver), distance_m);
+}
+
 void ViceHookNativeAdapter::task_vehicle_drive_waypoint(
     const EntityRef& veh, int pace_mode, const Vec3& dest,
     float speed_mps, uint32_t driving_style) {
@@ -390,6 +395,11 @@ void ViceHookNativeAdapter::task_guard_position(const EntityRef& ped, float radi
 void ViceHookNativeAdapter::clear_ped_tasks(const EntityRef& ped) {
     if (!ped.valid()) return;
     TASK::CLEAR_PED_TASKS(to_vh(ped), TRUE, TRUE);
+}
+
+void ViceHookNativeAdapter::clear_vehicle_tasks(const EntityRef& veh) {
+    if (!veh.valid()) return;
+    TASK::_CLEAR_VEHICLE_TASKS(to_vh(veh));
 }
 
 void ViceHookNativeAdapter::set_drive_cruise_speed(const EntityRef& ped, float speed_mps) {

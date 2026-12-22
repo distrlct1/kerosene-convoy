@@ -1,9 +1,11 @@
 # Progress (v0.0.1)
 
 ## Baseline Status
-- Base commit: `41fa783` on `main`.
+- Base commit: `095ccc4` on `main`.
 - Build: `build.bat` builds `build\ViceHook.lib`, `build\selftest.exe`, `build\ConvoyEscort.asi`, and runs `build\selftest.exe` automatically in step `[4/4]`.
-- Offline tests: `build\selftest.exe` prints pass/fail test count summary (12/12 passing).
+- Offline tests: `build\selftest.exe` prints pass/fail test count summary (14/14 passing).
+- Implemented 2-level Kerosene UI redesign: live `Target Car` preview + 3D world pill, `Add Target Car to Fleet`, `Follow Me / Hold Position`, `Follow Distance` (`Close=1m/Medium=12m/Far=22m`), expandable `Manage Fleet` (starts at 5 slots, `Add 5 Slots` up to 100), drivers-only defaults (`Passive`, `crew_count=1`), `Spawn Default Convoy (Debug)` gated under `Advanced / Debug`, and 3 drivers-only hotkeys.
+- Fixed Bugs 1, 2, and 3: `stop_companion_chase()` clears ped tasks, calls `_CLEAR_VEHICLE_TASKS`, reverts `SET_VEHICLE_IS_RACING(false)`, and resets drive tracking before entity deletion in `cleanup_unit_entities()`, `remove_driver()`, and `set_fleet_hold(true)`. `reset_all()` clears `fleet_holding_`. Added one-line post-dismiss log (`driver_ped_exists`, `driver_seat_free`, `veh_speed`) to `ViceHook.log`. Wired `min_distance_m` directly to Clip A `SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE` on dispatch and live change (removed `chase_ideal_distance_m`). Deferred `BRING_VEHICLE_TO_HALT` (`p1..p4` unconfirmed).
 - Refactored `src/` into one-job-per-file modules (Layers 0–6) with strict UI isolation behind `ConvoyController` and automated boundary checks in `scripts/verify.ps1`.
 - Implemented single-file convoy chaining (Slot 0 -> `player.vehicle`, Slot N -> nearest active preceding slot with immediate re-link), event-driven task dispatch with `GET_SCRIPT_TASK_STATUS` recovery, post-dispatch `SET_DRIVE_TASK_CRUISE_SPEED`/`MAX_CRUISE_SPEED`, `CatchupDrive`/`Chauffeur`/`CombatInVehicle` interval guards, and INI `driving_style` (`0x0` default) + `driver_aggressiveness` (`0.8` default, clamped `0.0-1.0`).
 - Mirrored Rockstar Clip A (`SET_TRANSPORT_CONFIG_FLAG(86/3,false)`, `_0xA270090D76B26A72(48/176,true)`, `_0x92D2F165D48A28BA(false)`, `TASK_VEHICLE_CHASE(..., 0x00051B7B)`, `_0xA012FE5FF833DC7F(2500,30.0f)`, `SET_VEHICLE_IS_RACING(true)`) for single-file driver-ped chaining and Clip B (`_0xB79C24D385DE0363`, `0x00110003`, `pace_mode 2/3`) for single-dispatch Chauffeur; reverted `SET_VEHICLE_IS_RACING(false)` in `vicehook_hygiene.cpp`; deleted dead `tick_catchup_drive()` and chase cruise-speed polling. Exact meanings of `0x00051B7B`, `_0xA012FE5FF833DC7F`, `_0xA270090D76B26A72`, `_0x92D2F165D48A28BA`, `_0xB79C24D385DE0363`, `_0x8604DA1A956F997C` remain unconfirmed.
@@ -18,14 +20,14 @@
 
 ## Working Features
 - Clean-room MIT SDK audit documented in `/docs/PHASE0_SDK_AUDIT.md` and `/docs/NATIVE_FINDINGS_1021.md`.
-- 9 decoupled C++17 addon modules implemented under `src/`.
+- Modular one-job-per-file C++17 addon modules implemented under `src/` (Layers 0–6) with strict UI isolation behind `ConvoyController`.
 - Pure radian formation math, narrow-road collapse, and speed matching.
 - Atomic INI persistence (`convoy_presets.ini`, `posts.ini`) and 2,000-entry-capped catalog loader.
 - Async spawn queue with monotonic `generation_id` cancellation and late-arrival deletion.
 - Independent 14-state per-unit FSM with round-robin ticks and hygiene revert tracking.
-- Paginated Kerosene API 1.3 menu, conflict-free hotkeys, and 2 HUD widgets.
+- 2-level Kerosene API 1.3 menu, 3 drivers-only hotkeys, and HUD widgets (status strip, chevrons, 3D target pill).
 - Adopt closest unlocked vehicle into convoy (`adopt_vehicle` hotkey, default: none); refuses locked cars and never overwrites occupied/faulted slots.
-- **Manage Fleet** submenu lists slots 1–6 (vehicle label, driver status `Active`/`Dead`/`Missing`/`Spawning`/`None`) and `Remove Driver` (deletes driver ped only; car stays intact).
+- Expandable **Manage Fleet** submenu starts at 5 slots (`Add 5 Slots` up to 100), live `Target Car` preview + 3D world pill, drivers-only defaults (`Passive`, `crew_count=1`), `Remove Driver`, and `Spawn Default Convoy (Debug)` under `Advanced / Debug`.
 - 8-scenario automated fleet stress test (`test_fleet_stress`) passes inside `build\selftest.exe`.
 - Fixed 32-bit `ENTITY::GET_ENTITY_MODEL` truncation by invoking `0x6DEF2C9A2589560Cull` as `uint64_t`.
 - Live `phase1_probe.txt` verified 16/16 natives, 3/3 `game_fields`, seat indices (`-1` driver, `0..4` passengers), and `vehicles=420` pool count.

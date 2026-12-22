@@ -99,7 +99,6 @@ std::string serialize_presets_ini(const std::vector<NamedPreset>& presets) {
         os << "drive_style_preset=" << to_string(c.drive_style_preset) << "\n";
         os << "driving_style=" << format_hex32(c.driving_style) << "\n";
         os << "chase_follow_flags=" << format_hex32(c.chase_follow_flags) << "\n";
-        os << "chase_ideal_distance_m=" << c.chase_ideal_distance_m << "\n";
         os << "drive_style_raw_int=" << c.drive_style_raw_int << "\n";
         os << "base_cruise_speed_mps=" << c.base_cruise_speed_mps << "\n";
         os << "max_catchup_speed_mps=" << c.max_catchup_speed_mps << "\n";
@@ -130,7 +129,7 @@ std::string serialize_presets_ini(const std::vector<NamedPreset>& presets) {
         os << "warp_distance_m=" << c.warp_distance_m << "\n";
         os << "stuck_timeout_s=" << c.stuck_timeout_s << "\n";
 
-        for (int i = 0; i < kMaxEscortSlots; ++i) {
+        for (int i = 0; i < static_cast<int>(c.slots.size()); ++i) {
             const auto& s = c.slots[i];
             if (!s.enabled && i >= c.escort_vehicle_count) continue;
             os << "\n[preset." << p.id << ".slot" << i << "]\n";
@@ -209,7 +208,10 @@ bool parse_presets_ini(const std::string& text, std::vector<NamedPreset>& out) {
         NamedPreset& p = ensure_preset(active_id);
         ConvoyConfig& c = p.config;
 
-        if (active_slot >= 0 && active_slot < kMaxEscortSlots) {
+        if (active_slot >= 0 && active_slot < kMaxMenuFleetSlots) {
+            if (active_slot >= static_cast<int>(c.slots.size())) {
+                c.slots.resize(static_cast<size_t>(active_slot + 1));
+            }
             SlotConfig& sl = c.slots[active_slot];
             if (key == "enabled") sl.enabled = parse_bool(val, sl.enabled);
             else if (key == "vehicle_mode") sl.vehicle_mode = parse_vehicle_mode(val);
@@ -233,7 +235,7 @@ bool parse_presets_ini(const std::string& text, std::vector<NamedPreset>& out) {
             }
         } else {
             if (key == "display_name") c.display_name = val;
-            else if (key == "escort_vehicle_count") c.escort_vehicle_count = std::max(0, std::min(kMaxEscortSlots, parse_int(val, c.escort_vehicle_count)));
+            else if (key == "escort_vehicle_count") c.escort_vehicle_count = std::max(0, std::min(kMaxMenuFleetSlots, parse_int(val, c.escort_vehicle_count)));
             else if (key == "total_guard_cap") c.total_guard_cap = std::max(1, std::min(kMaxGuardCap, parse_int(val, c.total_guard_cap)));
             else if (key == "spawn_distance_m") c.spawn_distance_m = parse_float(val, c.spawn_distance_m);
             else if (key == "auto_adopt_existing") c.auto_adopt_existing = parse_bool(val, c.auto_adopt_existing);
@@ -246,7 +248,6 @@ bool parse_presets_ini(const std::string& text, std::vector<NamedPreset>& out) {
             else if (key == "drive_style_preset") c.drive_style_preset = parse_drive_style_preset(val);
             else if (key == "driving_style") c.driving_style = parse_uint32(val, c.driving_style);
             else if (key == "chase_follow_flags") c.chase_follow_flags = parse_uint32(val, c.chase_follow_flags);
-            else if (key == "chase_ideal_distance_m") c.chase_ideal_distance_m = std::max(0.0f, parse_float(val, c.chase_ideal_distance_m));
             else if (key == "drive_style_raw_int") c.drive_style_raw_int = parse_int(val, c.drive_style_raw_int);
             else if (key == "base_cruise_speed_mps") c.base_cruise_speed_mps = parse_float(val, c.base_cruise_speed_mps);
             else if (key == "max_catchup_speed_mps") c.max_catchup_speed_mps = parse_float(val, c.max_catchup_speed_mps);

@@ -1,5 +1,6 @@
 #include "hud_widgets.h"
 #include "kerosene_addon.h"
+#include "ui_strings.h"
 
 #include <cstdio>
 
@@ -85,18 +86,23 @@ void HudWidgets::draw_status(const KeroHudFrameV1* f) {
     panel.shadow_y = 2.0f;
     api_->draw_box(c, 0.0f, 0.0f, f->width, f->height, &panel);
 
+    int active = 0;
+    for (const auto& u : state.units) {
+        if (u.state != UnitState::Unspawned) ++active;
+    }
+
     char header[96];
-    std::snprintf(header, sizeof(header), "CONVOY  %s  |  %s",
-                  to_string(state.formation_preset), to_string(state.roe_posture));
+    std::snprintf(header, sizeof(header), "CONVOY  %d/%d  |  %s",
+                  active, state.fleet_capacity, state.fleet_holding ? "HOLD" : "FOLLOW");
     api_->draw_text(c, 12.0f, 10.0f, header, 13.0f, 0x8CC4FFFF, KEROSENE_TEXT_SHADOW);
 
     float y = 32.0f;
-    for (int i = 0; i < kMaxEscortSlots && y < f->height - 16.0f; ++i) {
+    for (size_t i = 0; i < state.units.size() && y < f->height - 16.0f; ++i) {
         const HudUnitView& u = state.units[i];
         if (u.state == UnitState::Unspawned && !(f->flags & KEROSENE_FRAME_EDITING)) continue;
 
         char row[64];
-        std::snprintf(row, sizeof(row), "U%d [%s] %.0fm", i + 1, unit_state_tag(u.state), u.distance_to_leader_m);
+        std::snprintf(row, sizeof(row), "U%d [%s] %.0fm", static_cast<int>(i) + 1, unit_state_tag(u.state), u.distance_to_leader_m);
         api_->draw_text(c, 12.0f, y, row, 13.0f, 0xFFFFFFFF, KEROSENE_TEXT_LEFT);
 
         // Compact HP bar
@@ -113,10 +119,34 @@ void HudWidgets::draw_status(const KeroHudFrameV1* f) {
 void HudWidgets::draw_markers(const KeroHudFrameV1* /*f*/) {
     if (!api_ || !KEROSENE_API_HAS(api_, world_to_screen)) return;
     const HudStateView state = controller_.hud_state_view(true);
-    if (!state.world_markers_enabled || !state.deployed) return;
+    if (!state.world_markers_enabled) return;
 
     void* c = api_->context;
-    for (int i = 0; i < kMaxEscortSlots; ++i) {
+
+    // Show live 3D tag above the currently targeted car before clicking Assign.
+    if (state.target_vehicle.has_world_pos && state.target_vehicle.status != TargetVehicleStatus::None) {
+        const float world[3] = {
+            state.target_vehicle.world_pos.x,
+            state.target_vehicle.world_pos.y,
+            state.target_vehicle.world_pos.z + 2.4f
+        };
+        float xy[2] = {};
+        if (api_->world_to_screen(c, world, xy) == KEROSENE_OK) {
+            char pill[64] = {};
+            format_target_preview(state.target_vehicle, pill, sizeof(pill));
+            const uint32_t col =
+                (state.target_vehicle.status == TargetVehicleStatus::Ready) ? 0x4CD964FF :
+                (state.target_vehicle.status == TargetVehicleStatus::Locked) ? 0xFF5A52FF :
+                (state.target_vehicle.status == TargetVehicleStatus::AlreadyInFleet) ? 0x4EA1FFFF :
+                0xFFCC00FF;
+            api_->draw_text(c, xy[0], xy[1], pill, 13.0f, col,
+                            KEROSENE_TEXT_CENTER | KEROSENE_TEXT_BOTTOM | KEROSENE_TEXT_OUTLINE);
+        }
+    }
+
+    if (!state.deployed) return;
+
+    for (size_t i = 0; i < state.units.size(); ++i) {
         const HudUnitView& u = state.units[i];
         if (!u.has_world_pos) continue;
 
@@ -133,7 +163,7 @@ void HudWidgets::draw_markers(const KeroHudFrameV1* /*f*/) {
         api_->draw_poly(c, tri, 3, 0x4EA1FFE0);
 
         char tag[32];
-        std::snprintf(tag, sizeof(tag), "U%d %.0fm", i + 1, u.distance_to_leader_m);
+        std::snprintf(tag, sizeof(tag), "U%d %.0fm", static_cast<int>(i) + 1, u.distance_to_leader_m);
         api_->draw_text(c, xy[0], xy[1] - 14.0f, tag, 12.0f, 0xFFFFFFFF, KEROSENE_TEXT_CENTER | KEROSENE_TEXT_BOTTOM | KEROSENE_TEXT_OUTLINE);
     }
 }

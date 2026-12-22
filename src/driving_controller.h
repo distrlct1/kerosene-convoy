@@ -4,7 +4,7 @@
 #include "driving_trace.h"
 #include "native_adapter.h"
 
-#include <array>
+#include <vector>
 #include <cstdint>
 #include <functional>
 
@@ -23,28 +23,29 @@ public:
     EntityRef resolve_escort_target(
         int slot_index,
         const PlayerSnapshot& player,
-        const std::array<ConvoyUnit, kMaxEscortSlots>& units) const;
+        const std::vector<ConvoyUnit>& units) const;
     EntityRef resolve_follow_target_ped(
         int slot_index,
         const PlayerSnapshot& player,
-        const std::array<ConvoyUnit, kMaxEscortSlots>& units) const;
-    void stop_companion_chase(ConvoyUnit& u);
+        const std::vector<ConvoyUnit>& units) const;
+    void stop_companion_chase(ConvoyUnit& u, double now_s);
+    void update_companion_chase_distance(std::vector<ConvoyUnit>& units);
     bool is_drive_task_ended(const ConvoyUnit& u) const;
 
     void refresh_vehicle_escort(
         ConvoyUnit& u,
         const PlayerSnapshot& player,
-        const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        const std::vector<ConvoyUnit>& units,
         double now_s);
     void relink_downstream_slots(
         int removed_slot,
-        std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        std::vector<ConvoyUnit>& units,
         double now_s);
 
     void tick_escorting(
         ConvoyUnit& u,
         const PlayerSnapshot& player,
-        const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        const std::vector<ConvoyUnit>& units,
         const Vec3& unit_pos,
         bool has_threat,
         double dt_s,

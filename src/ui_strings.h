@@ -22,9 +22,15 @@ void format_fleet_slot_row(
     char* out,
     uint32_t cap);
 
+void format_target_preview(
+    const TargetVehicleView& view,
+    char* out,
+    uint32_t cap);
+
 void format_adopt_feedback(
     AdoptResult result,
     int slot_index,
+    int fleet_capacity,
     const std::string& vehicle_label,
     char* out,
     uint32_t cap);

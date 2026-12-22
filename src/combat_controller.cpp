@@ -41,7 +41,7 @@ EntityRef CombatController::evaluate_threat(const Vec3& unit_pos) const {
 void CombatController::refresh_follow_on_foot(
     ConvoyUnit& u,
     const PlayerSnapshot& player,
-    const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    const std::vector<ConvoyUnit>& units,
     double now_s) {
 
     if (config_.on_foot_mode == OnFootMode::FollowInVehicle && u.vehicle.valid() &&
@@ -173,7 +173,7 @@ void CombatController::tick_combat_on_foot(
     }
 }
 
-void CombatController::order_stay_follow_toggle(std::array<ConvoyUnit, kMaxEscortSlots>& units) {
+void CombatController::order_stay_follow_toggle(std::vector<ConvoyUnit>& units) {
     for (auto& u : units) {
         if (u.state == UnitState::Unspawned || u.state == UnitState::Faulted) continue;
         u.is_holding_stay = !u.is_holding_stay;
@@ -184,7 +184,7 @@ void CombatController::order_stay_follow_toggle(std::array<ConvoyUnit, kMaxEscor
     }
 }
 
-void CombatController::order_holster_toggle(std::array<ConvoyUnit, kMaxEscortSlots>& units) {
+void CombatController::order_holster_toggle(std::vector<ConvoyUnit>& units) {
     config_.weapons_holstered = !config_.weapons_holstered;
     for (auto& u : units) {
         for (const auto& p : u.crew) {
@@ -193,7 +193,7 @@ void CombatController::order_holster_toggle(std::array<ConvoyUnit, kMaxEscortSlo
     }
 }
 
-void CombatController::order_post_at_player(std::array<ConvoyUnit, kMaxEscortSlots>& units) {
+void CombatController::order_post_at_player(std::vector<ConvoyUnit>& units) {
     const PlayerSnapshot player = adapter_.query_player();
     if (!player.valid) return;
     for (auto& u : units) {
@@ -209,7 +209,7 @@ void CombatController::order_post_at_player(std::array<ConvoyUnit, kMaxEscortSlo
     }
 }
 
-void CombatController::order_takedown_aimed(std::array<ConvoyUnit, kMaxEscortSlots>& units) {
+void CombatController::order_takedown_aimed(std::vector<ConvoyUnit>& units) {
     EntityRef target{};
     if (!adapter_.get_aimed_entity(target) || !target.valid()) return;
     // Never target player, Jason, or Lucia when protect_story_leads is enabled.

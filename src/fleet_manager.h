@@ -7,8 +7,9 @@
 #include "native_adapter.h"
 #include "spawn_manager.h"
 
-#include <array>
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace convoy {
 
@@ -36,48 +37,53 @@ public:
     bool is_deployed() const noexcept { return deployed_; }
 
     void deploy_all(
-        std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        std::vector<ConvoyUnit>& units,
         double now_s,
         const TransitionFn& transition);
 
     void dismiss_all(
-        std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        std::vector<ConvoyUnit>& units,
         double now_s,
         const TransitionFn& transition);
 
     void reset_all(
-        std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        std::vector<ConvoyUnit>& units,
         double now_s,
         const TransitionFn& transition);
 
+    TargetVehicleView inspect_target_vehicle(
+        const std::vector<ConvoyUnit>& units,
+        bool include_world_pos) const;
+
     AdoptResult adopt_closest_vehicle(
-        std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        std::vector<ConvoyUnit>& units,
         double now_s,
         const TransitionFn& transition,
-        int* out_slot_index = nullptr);
+        int* out_slot_index = nullptr,
+        std::string* out_vehicle_label = nullptr);
 
     DriverStatus get_driver_status(
-        const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        const std::vector<ConvoyUnit>& units,
         int slot_index) const;
 
     bool remove_driver(
-        std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        std::vector<ConvoyUnit>& units,
         int slot_index,
         double now_s,
         const TransitionFn& transition);
 
     void handle_spawn_result(
-        std::array<ConvoyUnit, kMaxEscortSlots>& units,
+        std::vector<ConvoyUnit>& units,
         const SpawnResult& res,
         double now_s,
         const TransitionFn& transition);
 
-    void sync_live_config(std::array<ConvoyUnit, kMaxEscortSlots>& units);
+    void sync_live_config(std::vector<ConvoyUnit>& units);
     void apply_unit_hygiene(ConvoyUnit& u, bool enable);
     void cleanup_unit_entities(ConvoyUnit& u);
 
-    int active_unit_count(const std::array<ConvoyUnit, kMaxEscortSlots>& units) const noexcept;
-    int active_guard_count(const std::array<ConvoyUnit, kMaxEscortSlots>& units) const noexcept;
+    int active_unit_count(const std::vector<ConvoyUnit>& units) const noexcept;
+    int active_guard_count(const std::vector<ConvoyUnit>& units) const noexcept;
 
 private:
     ModelKey resolve_slot_vehicle_key(int slot_index, const PlayerSnapshot& player) const;

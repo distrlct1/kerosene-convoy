@@ -61,7 +61,7 @@ ModelKey FleetManager::resolve_slot_ped_key(int slot_index, int crew_idx) const 
 }
 
 void FleetManager::deploy_all(
-    std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    std::vector<ConvoyUnit>& units,
     double now_s,
     const TransitionFn& transition) {
 
@@ -73,11 +73,16 @@ void FleetManager::deploy_all(
         return;
     }
 
+    const int cap = static_cast<int>(units.size());
+    if (static_cast<int>(config_.slots.size()) < cap) {
+        config_.slots.resize(static_cast<size_t>(cap));
+    }
+
     deployed_ = true;
     int guards_remaining = clamp_val(config_.total_guard_cap, 1, kMaxGuardCap);
-    const int target_slots = clamp_val(config_.escort_vehicle_count, 0, kMaxEscortSlots);
+    const int target_slots = clamp_val(config_.escort_vehicle_count, 0, cap);
 
-    for (int i = 0; i < kMaxEscortSlots; ++i) {
+    for (int i = 0; i < cap; ++i) {
         ConvoyUnit& u = units[i];
         SlotConfig& sc = config_.slots[i];
         if (i >= target_slots || guards_remaining <= 0) {
@@ -122,6 +127,9 @@ void FleetManager::deploy_all(
 }
 
 void FleetManager::cleanup_unit_entities(ConvoyUnit& u) {
+    const EntityRef saved_veh = u.vehicle;
+    const EntityRef saved_drv = u.crew[0];
+    driving_.stop_companion_chase(u, last_now_s_);
     apply_unit_hygiene(u, false);
     if (u.blip_id > 0) {
         adapter_.remove_blip(u.blip_id);
@@ -132,6 +140,16 @@ void FleetManager::cleanup_unit_entities(ConvoyUnit& u) {
             adapter_.delete_entity(ped);
             ped = EntityRef{};
         }
+    }
+    if (saved_veh.valid() || saved_drv.valid()) {
+        const bool drv_exists = saved_drv.valid() && adapter_.entity_exists(saved_drv);
+        const bool seat_free = saved_veh.valid() && adapter_.is_vehicle_seat_free(saved_veh, adapter_.constants().seat_driver);
+        const float veh_speed = saved_veh.valid() ? adapter_.get_entity_speed_mps(saved_veh) : 0.0f;
+        char dmsg[128];
+        std::snprintf(dmsg, sizeof(dmsg),
+            "Post-dismiss slot %d: driver_ped_exists=%d driver_seat_free=%d veh_speed=%.2f",
+            u.slot_index + 1, drv_exists ? 1 : 0, seat_free ? 1 : 0, veh_speed);
+        diag_.log(LogLevel::Info, last_now_s_, dmsg);
     }
     if (u.vehicle.valid()) {
         if (!u.vehicle_adopted) {
@@ -153,7 +171,7 @@ void FleetManager::cleanup_unit_entities(ConvoyUnit& u) {
 }
 
 void FleetManager::dismiss_all(
-    std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    std::vector<ConvoyUnit>& units,
     double now_s,
     const TransitionFn& transition) {
 
@@ -172,7 +190,7 @@ void FleetManager::dismiss_all(
 }
 
 void FleetManager::reset_all(
-    std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    std::vector<ConvoyUnit>& units,
     double now_s,
     const TransitionFn& transition) {
 
@@ -187,19 +205,79 @@ void FleetManager::reset_all(
     }
 }
 
+TargetVehicleView FleetManager::inspect_target_vehicle(
+    const std::vector<ConvoyUnit>& units,
+    bool include_world_pos) const {
+
+    TargetVehicleView view;
+    std::vector<EntityRef> exclude;
+    exclude.reserve(units.size());
+    for (const auto& u : units) {
+        if (u.vehicle.valid()) {
+            exclude.push_back(u.vehicle);
+        }
+    }
+
+    EntityRef target_veh{};
+    if (adapter_.find_closest_vehicle(50.0f, exclude, target_veh) && target_veh.valid()) {
+        const ModelKey model = adapter_.get_entity_model(target_veh);
+        view.vehicle_label = adapter_.get_vehicle_display_name(target_veh, model);
+        if (include_world_pos) {
+            view.has_world_pos = true;
+            view.world_pos = adapter_.get_entity_coords(target_veh);
+        }
+        if (adapter_.entity_is_dead(target_veh) || !adapter_.is_vehicle_driveable(target_veh)) {
+            view.status = TargetVehicleStatus::NotDriveable;
+        } else if (adapter_.is_vehicle_locked(target_veh)) {
+            view.status = TargetVehicleStatus::Locked;
+        } else {
+            view.status = TargetVehicleStatus::Ready;
+        }
+        return view;
+    }
+
+    EntityRef any_veh{};
+    if (adapter_.find_closest_vehicle(50.0f, {}, any_veh) && any_veh.valid()) {
+        for (int i = 0; i < static_cast<int>(units.size()); ++i) {
+            if (units[i].vehicle == any_veh) {
+                view.status = TargetVehicleStatus::AlreadyInFleet;
+                view.existing_slot_index = i;
+                view.vehicle_label = units[i].vehicle_label.empty()
+                    ? adapter_.get_vehicle_display_name(any_veh, adapter_.get_entity_model(any_veh))
+                    : units[i].vehicle_label;
+                if (include_world_pos) {
+                    view.has_world_pos = true;
+                    view.world_pos = adapter_.get_entity_coords(any_veh);
+                }
+                return view;
+            }
+        }
+    }
+
+    view.status = TargetVehicleStatus::None;
+    return view;
+}
+
 AdoptResult FleetManager::adopt_closest_vehicle(
-    std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    std::vector<ConvoyUnit>& units,
     double now_s,
     const TransitionFn& transition,
-    int* out_slot_index) {
+    int* out_slot_index,
+    std::string* out_vehicle_label) {
 
     if (out_slot_index) *out_slot_index = -1;
+    if (out_vehicle_label) out_vehicle_label->clear();
     const double t = (now_s > last_now_s_) ? now_s : last_now_s_;
     last_now_s_ = t;
 
+    const int cap = static_cast<int>(units.size());
+    if (static_cast<int>(config_.slots.size()) < cap) {
+        config_.slots.resize(static_cast<size_t>(cap));
+    }
+
     // Exclude every vehicle already assigned to any slot, including Faulted slots.
     std::vector<EntityRef> exclude;
-    exclude.reserve(kMaxEscortSlots);
+    exclude.reserve(units.size());
     for (const auto& u : units) {
         if (u.vehicle.valid()) {
             exclude.push_back(u.vehicle);
@@ -208,8 +286,27 @@ AdoptResult FleetManager::adopt_closest_vehicle(
 
     EntityRef target_veh{};
     if (!adapter_.find_closest_vehicle(50.0f, exclude, target_veh) || !target_veh.valid()) {
+        EntityRef any_veh{};
+        if (adapter_.find_closest_vehicle(50.0f, {}, any_veh) && any_veh.valid()) {
+            for (int i = 0; i < cap; ++i) {
+                if (units[i].vehicle == any_veh) {
+                    if (out_slot_index) *out_slot_index = i;
+                    if (out_vehicle_label) {
+                        *out_vehicle_label = units[i].vehicle_label.empty()
+                            ? adapter_.get_vehicle_display_name(any_veh, adapter_.get_entity_model(any_veh))
+                            : units[i].vehicle_label;
+                    }
+                    return AdoptResult::AlreadyInConvoy;
+                }
+            }
+        }
         return AdoptResult::NoVehicleInView;
     }
+
+    const ModelKey target_model = adapter_.get_entity_model(target_veh);
+    const std::string target_label = adapter_.get_vehicle_display_name(target_veh, target_model);
+    if (out_vehicle_label) *out_vehicle_label = target_label;
+
     if (adapter_.entity_is_dead(target_veh) || !adapter_.is_vehicle_driveable(target_veh)) {
         return AdoptResult::NotDriveable;
     }
@@ -218,15 +315,16 @@ AdoptResult FleetManager::adopt_closest_vehicle(
         return AdoptResult::VehicleLocked;
     }
 
-    for (const auto& u : units) {
-        if (u.vehicle == target_veh) {
+    for (int i = 0; i < cap; ++i) {
+        if (units[i].vehicle == target_veh) {
+            if (out_slot_index) *out_slot_index = i;
             return AdoptResult::AlreadyInConvoy;
         }
     }
 
     // Never overwrite a slot that still holds a vehicle handle.
     int slot_idx = -1;
-    for (int i = 0; i < kMaxEscortSlots; ++i) {
+    for (int i = 0; i < cap; ++i) {
         if (!units[i].vehicle.valid() &&
             (units[i].state == UnitState::Unspawned || units[i].state == UnitState::Dismissed || units[i].state == UnitState::Faulted)) {
             slot_idx = i;
@@ -249,8 +347,8 @@ AdoptResult FleetManager::adopt_closest_vehicle(
 
     deployed_ = true;
     u.vehicle = target_veh;
-    u.vehicle_model = adapter_.get_entity_model(target_veh);
-    u.vehicle_label = adapter_.get_vehicle_display_name(target_veh, u.vehicle_model);
+    u.vehicle_model = target_model;
+    u.vehicle_label = target_label;
     u.driver_label = sc.ped_archetypes[0];
     u.vehicle_adopted = true;
     u.consecutive_faults = 0;
@@ -268,9 +366,7 @@ AdoptResult FleetManager::adopt_closest_vehicle(
     }
     apply_unit_hygiene(u, true);
 
-    const int guards_left = clamp_val(config_.total_guard_cap, 1, kMaxGuardCap) - active_guard_count(units);
-    const int desired_crew = clamp_val(sc.crew_count, 1, kMaxCrewPerSlot);
-    const int crew_to_spawn = (guards_left > 0) ? clamp_val(desired_crew, 1, guards_left) : 1;
+    const int crew_to_spawn = 1; // Drivers-only mode: 1 driver per adopted vehicle.
 
     u.pending_vehicle_spawn = false;
     u.pending_crew_spawns = crew_to_spawn;
@@ -290,10 +386,10 @@ AdoptResult FleetManager::adopt_closest_vehicle(
 }
 
 DriverStatus FleetManager::get_driver_status(
-    const std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    const std::vector<ConvoyUnit>& units,
     int slot_index) const {
 
-    if (slot_index < 0 || slot_index >= kMaxEscortSlots) return DriverStatus::None;
+    if (slot_index < 0 || slot_index >= static_cast<int>(units.size())) return DriverStatus::None;
     const ConvoyUnit& u = units[slot_index];
     if (!u.vehicle.valid() && !u.crew[0].valid() && u.pending_crew_spawns == 0) {
         return DriverStatus::None;
@@ -311,18 +407,21 @@ DriverStatus FleetManager::get_driver_status(
 }
 
 bool FleetManager::remove_driver(
-    std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    std::vector<ConvoyUnit>& units,
     int slot_index,
     double now_s,
     const TransitionFn& transition) {
 
-    if (slot_index < 0 || slot_index >= kMaxEscortSlots) return false;
+    if (slot_index < 0 || slot_index >= static_cast<int>(units.size())) return false;
     ConvoyUnit& u = units[slot_index];
     if (!u.vehicle.valid() && !u.crew[0].valid() && u.pending_crew_spawns == 0) {
         return false; // Idempotent no-op for already-empty slot.
     }
 
+    const EntityRef saved_veh = u.vehicle;
+    const EntityRef saved_drv = u.crew[0];
     spawner_.cancel_slot(slot_index);
+    driving_.stop_companion_chase(u, now_s);
     apply_unit_hygiene(u, false);
 
     // Delete only addon-created driver/crew peds. Never delete or modify the vehicle entity.
@@ -333,6 +432,16 @@ bool FleetManager::remove_driver(
             }
             ped = EntityRef{};
         }
+    }
+    if (saved_veh.valid() || saved_drv.valid()) {
+        const bool drv_exists = saved_drv.valid() && adapter_.entity_exists(saved_drv);
+        const bool seat_free = saved_veh.valid() && adapter_.is_vehicle_seat_free(saved_veh, adapter_.constants().seat_driver);
+        const float veh_speed = saved_veh.valid() ? adapter_.get_entity_speed_mps(saved_veh) : 0.0f;
+        char dmsg[128];
+        std::snprintf(dmsg, sizeof(dmsg),
+            "Post-dismiss slot %d: driver_ped_exists=%d driver_seat_free=%d veh_speed=%.2f",
+            slot_index + 1, drv_exists ? 1 : 0, seat_free ? 1 : 0, veh_speed);
+        diag_.log(LogLevel::Info, now_s, dmsg);
     }
     if (u.blip_id > 0) {
         adapter_.remove_blip(u.blip_id);
@@ -369,12 +478,12 @@ bool FleetManager::remove_driver(
 }
 
 void FleetManager::handle_spawn_result(
-    std::array<ConvoyUnit, kMaxEscortSlots>& units,
+    std::vector<ConvoyUnit>& units,
     const SpawnResult& res,
     double now_s,
     const TransitionFn& transition) {
 
-    if (res.slot_index < 0 || res.slot_index >= kMaxEscortSlots) return;
+    if (res.slot_index < 0 || res.slot_index >= static_cast<int>(units.size())) return;
     ConvoyUnit& u = units[res.slot_index];
 
     if (res.canceled) {
@@ -497,7 +606,7 @@ void FleetManager::apply_unit_hygiene(ConvoyUnit& u, bool enable) {
     }
 }
 
-void FleetManager::sync_live_config(std::array<ConvoyUnit, kMaxEscortSlots>& units) {
+void FleetManager::sync_live_config(std::vector<ConvoyUnit>& units) {
     trace_.set_enabled(config_.trace_driving_calls);
     for (auto& u : units) {
         if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
@@ -519,7 +628,7 @@ void FleetManager::sync_live_config(std::array<ConvoyUnit, kMaxEscortSlots>& uni
     }
 }
 
-int FleetManager::active_unit_count(const std::array<ConvoyUnit, kMaxEscortSlots>& units) const noexcept {
+int FleetManager::active_unit_count(const std::vector<ConvoyUnit>& units) const noexcept {
     int n = 0;
     for (const auto& u : units) {
         if (u.state != UnitState::Unspawned && u.state != UnitState::Dismissed && u.state != UnitState::Faulted) ++n;
@@ -527,7 +636,7 @@ int FleetManager::active_unit_count(const std::array<ConvoyUnit, kMaxEscortSlots
     return n;
 }
 
-int FleetManager::active_guard_count(const std::array<ConvoyUnit, kMaxEscortSlots>& units) const noexcept {
+int FleetManager::active_guard_count(const std::vector<ConvoyUnit>& units) const noexcept {
     int n = 0;
     for (const auto& u : units) {
         n += u.crew_alive_count;

@@ -18,9 +18,11 @@ constexpr uint32_t kMaxDrawPrims     = 8192;
 constexpr uint32_t kMaxCustomEntries = 2000;
 constexpr uint32_t kMaxIdLen         = 64;
 constexpr uint32_t kMaxLabelLen      = 96;
-constexpr int      kMaxEscortSlots   = 6;
-constexpr int      kMaxCrewPerSlot   = 8;
-constexpr int      kMaxGuardCap      = 16;
+constexpr int      kDefaultFleetSlots = 5;
+constexpr int      kFleetExpandStep   = 5;
+constexpr int      kMaxMenuFleetSlots = 100;
+constexpr int      kMaxCrewPerSlot    = 8;
+constexpr int      kMaxGuardCap       = 16;
 
 // GTA VI VM 16-byte Entity handle (matches ViceHook sdk/inc/types.h)
 #pragma pack(push, 1)
@@ -127,6 +129,22 @@ enum class DriverStatus : int {
     Missing,
 };
 
+enum class TargetVehicleStatus : int {
+    None = 0,
+    Ready,
+    Locked,
+    AlreadyInFleet,
+    NotDriveable,
+};
+
+struct TargetVehicleView {
+    TargetVehicleStatus status = TargetVehicleStatus::None;
+    std::string vehicle_label;
+    int existing_slot_index = -1;
+    bool has_world_pos = false;
+    Vec3 world_pos;
+};
+
 enum class AdoptResult : int {
     Adopted = 0,
     NoVehicleInView,
@@ -178,7 +196,7 @@ struct SlotConfig {
     bool enabled = false;
     VehicleMode vehicle_mode = VehicleMode::MatchPlayer;
     ModelKey vehicle_key = 0;
-    int crew_count = 2;
+    int crew_count = 1;
     SeatAssignment seat_assignment = SeatAssignment::Auto;
     std::string ped_archetypes[kMaxCrewPerSlot] = {
         "PrivateSecurity", "PrivateSecurity", "PrivateSecurity", "PrivateSecurity",
@@ -213,7 +231,7 @@ struct ConvoyConfig {
     int total_guard_cap = 7;
     float spawn_distance_m = 12.0f;
     bool auto_adopt_existing = true;
-    SlotConfig slots[kMaxEscortSlots];
+    std::vector<SlotConfig> slots;
 
     // Formation & Catch-up (§6.2)
     FormationPreset formation_preset = FormationPreset::ColumnTrail;
@@ -239,7 +257,6 @@ struct ConvoyConfig {
     float driver_aggressiveness = 0.8f;
     uint32_t driving_style = 0x00110003u; // Captured RydeMe fast style (omits 0x4000 speed cap); bits 0x10000/0x100000 unconfirmed.
     uint32_t chase_follow_flags = 0x00051B7Bu; // Captured Clip A TASK_VEHICLE_CHASE p2 (exact bit meanings unconfirmed).
-    float chase_ideal_distance_m = 0.0f;       // 0 = Rockstar default; >0 sets SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE.
     DriveStylePreset drive_style_preset = DriveStylePreset::EscortTactical;
     int32_t drive_style_raw_int = 0; // Editable live in Advanced/Debug for Phase 1 A/B testing
     bool flag_stop_for_vehicles = true;
@@ -252,7 +269,7 @@ struct ConvoyConfig {
     bool trace_driving_calls = false;
 
     // Combat & ROE (§6.4)
-    RoePosture roe_posture = RoePosture::Defensive;
+    RoePosture roe_posture = RoePosture::Passive;
     bool all_guards_engage = true;
     bool friendly_fire = false;
     bool protect_story_leads = true;
@@ -286,6 +303,7 @@ struct ConvoyConfig {
     float audio_cue_volume = 0.5f;
 
     ConvoyConfig() {
+        slots.resize(kDefaultFleetSlots);
         slots[0].enabled = true;
         slots[1].enabled = true;
     }

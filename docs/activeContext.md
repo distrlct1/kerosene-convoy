@@ -1,19 +1,20 @@
 # Active Context
 
-**Version:** v0.0.1 (uncommitted changes atop `41fa783`)
+**Version:** v0.0.1 (uncommitted changes atop `095ccc4`)
 **Date:** 2026-12-22
 
 ## Current Focus
-Implemented Rockstar-mirrored Clip A (`TASK_VEHICLE_CHASE` ped chaining) and Clip B (`_0xB79C24D385DE0363` waypoint drive) with racing-flag hygiene revert and dead-code cleanup.
+Fixed Bugs 1, 2, and 3 (clean Dismiss All / Remove Driver / Hold task clearing, `fleet_holding_` reset, post-dismiss diagnostic log, and Follow Distance wired to Clip A).
 
 ## Active Files
-- `src/vicehook_adapter.{h,cpp}`, `src/vicehook_hygiene.{h,cpp}`: Added Clip A/B native sequences and `SET_VEHICLE_IS_RACING(false)` revert.
-- `src/driving_controller.{h,cpp}`, `src/convoy_brain.cpp`, `src/fleet_manager.cpp`: Switched single-file follow to Clip A driver-ped chaining, Chauffeur to single-dispatch Clip B, deleted `tick_catchup_drive()`.
-- `src/convoy_types.h`, `src/preset_store.cpp`: Default `driving_style=0x00110003`, added `chase_follow_flags=0x00051B7B` and `chase_ideal_distance_m=0.0`.
-- `tests/selftest.cpp`: Updated for Clip A/B, ped chaining, racing-flag revert, on-foot guard, and INI round-trip.
+- `src/native_adapter.h`, `src/vicehook_adapter.{h,cpp}`: Added `clear_vehicle_tasks` (`_CLEAR_VEHICLE_TASKS`) and `set_chase_ideal_pursuit_distance` (`SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE`).
+- `src/driving_controller.{h,cpp}`: `stop_companion_chase` clears ped/vehicle tasks, reverts racing flag, and resets tracking; `update_companion_chase_distance` updates active Clip A drivers live.
+- `src/fleet_manager.cpp`, `src/convoy_brain.{h,cpp}`, `src/convoy_controller.cpp`: Called `stop_companion_chase` before delete and on Hold; reset `fleet_holding_` in `reset_all()`; added post-dismiss log line (`ViceHook.log`).
+- `src/convoy_types.h`, `src/preset_store.cpp`, `src/ui_menu.cpp`, `tests/selftest.cpp`: Removed `chase_ideal_distance_m`, set `Close=1.0f`, added `dismiss_hold_and_follow_distance` test (14/14).
 
-## Blockers
-- Live GTA VI test needed for traffic weaving, 3-car spacing/ramming, and stepping out on foot.
+## Open Notes / Blockers
+- `BRING_VEHICLE_TO_HALT` deferred (`p1..p4` unconfirmed in ViceHook/Kerosene SDKs).
+- Clip A spacing under `0x00051B7B` remains `UNCONFIRMED` until live tested.
 
 ## Next Atomic Step
-Copy `build\ConvoyEscort.asi` into `VODKA\mods\` and run the 3-point live convoy test.
+Run in-game test: verify Dismiss All / Remove Driver / Hold stop the car cleanly, check `ViceHook.log` for the `Post-dismiss slot` line, and check Follow Distance spacing.
