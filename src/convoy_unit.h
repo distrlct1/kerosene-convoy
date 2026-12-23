@@ -63,6 +63,10 @@ struct ConvoyUnit {
     int pending_crew_spawns = 0;
     bool catchup_vehicle_requested = false;
     bool is_holding_stay = false;
+    bool standstill_pullup_active = false;
+    int standstill_pullup_count = 0;
+    double last_standstill_pullup_s = -100.0;
+    Vec3 last_pullup_leader_pos{};
 
     // HUD telemetry
     float distance_to_leader_m = 0.0f;

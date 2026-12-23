@@ -104,21 +104,6 @@ private:
     int last_weave_yaw_sign_ = 0;
     double last_weave_yaw_time_s_ = -100.0;
     double last_weave_reversal_s_ = -100.0;
-
-    // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
-    double standstill_active_start_s_ = 0.0;
-    float standstill_min_dist_m_ = -1.0f;
-    double standstill_escort_stop_s_ = -1.0;
-    int standstill_toggle_count_ = 0;
-    float peak_yaw_rad_s_ = 0.0f;
-    int drive_ticks_since_reset_ = 0;
-    bool had_drive_activity_ = false;
-    double last_summary_log_s_ = -100.0;
-    int metric_dist_updates_ = 0;
-    int metric_racing_toggles_ = 0;
-    int metric_mood_chase_redispatches_ = 0;
-    float metric_min_moving_dist_m_ = -1.0f;
-    double last_mood_change_s_ = -100.0;
 };
 
 } // namespace convoy
