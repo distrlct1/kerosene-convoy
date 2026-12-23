@@ -106,6 +106,15 @@ enum class DriveStylePreset : int {
     CustomFlags,
 };
 
+enum class TrafficMood : int {
+    Calm = 0,
+    CutUp = 1,
+};
+
+inline const char* traffic_mood_name(TrafficMood mood) noexcept {
+    return (mood == TrafficMood::CutUp) ? "Cut-Up" : "Calm";
+}
+
 enum class RoePosture : int {
     Passive = 0,
     Defensive,

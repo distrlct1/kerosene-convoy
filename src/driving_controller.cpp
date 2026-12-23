@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace convoy {
 namespace {
@@ -14,8 +15,20 @@ constexpr float  kStuckDispThresholdM    = 1.5f;
 constexpr float  kPackSwapMinSpeedMps    = 5.0f;
 constexpr float  kPackSwapLeadMarginM    = 6.0f;
 constexpr double kPackSwapCooldownS      = 1.5;
-constexpr float  kRacingOffSpeedMps      = 4.0f;
-constexpr float  kRacingOnSpeedMps       = 7.0f;
+
+// Phase 4: Standstill gap and auto-switching Calm / Cut-Up traffic mood constants.
+constexpr double kMaxClampedDtS           = 0.25;
+constexpr float  kStandstillEnterSpeedMps = 1.0f;
+constexpr double kStandstillEnterDelayS   = 0.5;
+constexpr float  kStandstillExitSpeedMps  = 2.5f;
+constexpr float  kStandstillExtraGapM     = 3.0f;
+constexpr float  kCalmExtraGapM           = 2.0f;
+constexpr float  kCutUpHighSpeedMps       = 20.0f;
+constexpr float  kCutUpWeaveMinSpeedMps   = 10.0f;
+constexpr float  kCutUpWeaveYawRateRadS   = 0.25f;
+constexpr double kCutUpWeaveWindowS       = 2.5;
+constexpr float  kCalmReturnMaxSpeedMps   = 14.0f;
+constexpr double kCalmReturnDwellS        = 3.0;
 
 } // namespace
 
@@ -32,8 +45,265 @@ void DrivingController::reset_drive_tracking(ConvoyUnit& u, double now_s) noexce
     u.active_waypoint_dest = Vec3{};
     u.active_waypoint_pace = 0;
     u.last_sent_speed_mps = -1.0f;
+    u.last_sent_pursuit_dist_m = -1.0f;
     u.last_speed_update_s = now_s - 10.0;
     u.driver_profile_dirty = true;
+}
+
+void DrivingController::reset_traffic_mood() noexcept {
+    traffic_mood_ = TrafficMood::Calm;
+    standstill_active_ = false;
+    standstill_timer_s_ = 0.0;
+    calm_dwell_timer_s_ = 0.0;
+    has_prev_player_heading_ = false;
+    prev_player_heading_rad_ = 0.0f;
+    last_weave_yaw_sign_ = 0;
+    last_weave_yaw_time_s_ = -100.0;
+    last_weave_reversal_s_ = -100.0;
+
+    // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+    standstill_active_start_s_ = 0.0;
+    standstill_min_dist_m_ = -1.0f;
+    standstill_escort_stop_s_ = -1.0;
+    standstill_toggle_count_ = 0;
+    peak_yaw_rad_s_ = 0.0f;
+    drive_ticks_since_reset_ = 0;
+    had_drive_activity_ = false;
+    last_summary_log_s_ = -100.0;
+    metric_dist_updates_ = 0;
+    metric_racing_toggles_ = 0;
+    metric_mood_chase_redispatches_ = 0;
+    metric_min_moving_dist_m_ = -1.0f;
+    last_mood_change_s_ = -100.0;
+}
+
+float DrivingController::active_extra_gap_m() const noexcept {
+    if (standstill_active_) return kStandstillExtraGapM;
+    return (traffic_mood_ == TrafficMood::Calm) ? kCalmExtraGapM : 0.0f;
+}
+
+float DrivingController::effective_companion_chase_distance_m() const noexcept {
+    if (config_.min_distance_m <= 0.0f) return 0.0f;
+    return config_.min_distance_m + active_extra_gap_m();
+}
+
+void DrivingController::update_traffic_mood(
+    const PlayerSnapshot& player,
+    std::vector<ConvoyUnit>& units,
+    double dt_s,
+    double now_s,
+    Diagnostics* diag) {
+
+    if (!player.valid || !player.alive || !player.in_vehicle) {
+        // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+        if (diag && had_drive_activity_) {
+            char msg[224] = {};
+            if (traffic_mood_ == TrafficMood::CutUp) {
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "Phase4Metric: MOOD_CHANGE from=Cut-Up to=Calm reason=RESET player_speed_mps=%.1f peak_yaw_rad_s=%.2f has_reversal=0 dwell_s=0.00 effective_dist_m=%.1f first_tick=0",
+                    player.speed_mps, peak_yaw_rad_s_, effective_companion_chase_distance_m());
+                diag->log(LogLevel::Info, now_s, msg);
+            }
+            std::snprintf(
+                msg, sizeof(msg),
+                "Phase4Metric: DRIVE_SUMMARY trigger=EXIT dist_updates=%d racing_toggles=%d mood_chase_redispatches=%d min_moving_dist_m=%.1f min_config_dist_m=%.1f standstill_toggles=%d",
+                metric_dist_updates_, metric_racing_toggles_, metric_mood_chase_redispatches_,
+                metric_min_moving_dist_m_, config_.min_distance_m, standstill_toggle_count_);
+            diag->log(LogLevel::Info, now_s, msg);
+        }
+        reset_traffic_mood();
+        return;
+    }
+    if (dt_s <= 0.0) {
+        return;
+    }
+    const double clamped_dt = std::min(dt_s, kMaxClampedDtS);
+
+    // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+    ++drive_ticks_since_reset_;
+    had_drive_activity_ = true;
+    if (last_summary_log_s_ < 0.0) {
+        last_summary_log_s_ = now_s;
+    }
+
+    const TrafficMood prev_mood = traffic_mood_;
+    const bool prev_standstill = standstill_active_;
+    const double prev_standstill_timer_s = standstill_timer_s_;
+    const double prev_calm_dwell_s = calm_dwell_timer_s_;
+
+    // Heading-delta weaving detector using wrapped deltas across +-pi.
+    if (has_prev_player_heading_) {
+        const float d_heading = normalize_rad(player.heading_rad - prev_player_heading_rad_);
+        const float yaw_rate = d_heading / static_cast<float>(clamped_dt);
+        // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+        peak_yaw_rad_s_ = std::max(peak_yaw_rad_s_, std::fabs(yaw_rate));
+        if (player.speed_mps >= kCutUpWeaveMinSpeedMps && std::fabs(yaw_rate) >= kCutUpWeaveYawRateRadS) {
+            const int sign = (yaw_rate > 0.0f) ? 1 : -1;
+            if (last_weave_yaw_sign_ != 0 &&
+                sign != last_weave_yaw_sign_ &&
+                (now_s - last_weave_yaw_time_s_) <= kCutUpWeaveWindowS) {
+                last_weave_reversal_s_ = now_s;
+            }
+            last_weave_yaw_sign_ = sign;
+            last_weave_yaw_time_s_ = now_s;
+        }
+    }
+    prev_player_heading_rad_ = player.heading_rad;
+    has_prev_player_heading_ = true;
+
+    // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+    float cur_min_dist = -1.0f;
+    bool all_stopped = false;
+    int active_chase_units = 0;
+    int stopped_chase_units = 0;
+    for (const auto& u : units) {
+        if (u.state != UnitState::Escorting || u.is_holding_stay ||
+            u.active_drive_kind != ActiveDriveKind::CompanionChase || !u.vehicle.valid()) {
+            continue;
+        }
+        ++active_chase_units;
+        const Vec3 leader_pos = (u.active_drive_target.valid())
+            ? adapter_.get_entity_coords(u.active_drive_target)
+            : player.position;
+        const float d = distance_3d(adapter_.get_entity_coords(u.vehicle), leader_pos);
+        if (cur_min_dist < 0.0f || d < cur_min_dist) cur_min_dist = d;
+        if (adapter_.get_entity_speed_mps(u.vehicle) < 0.5f) ++stopped_chase_units;
+    }
+    all_stopped = (active_chase_units > 0 && stopped_chase_units == active_chase_units);
+
+    if (!standstill_active_ && player.speed_mps >= kStandstillExitSpeedMps && cur_min_dist >= 0.0f) {
+        if (metric_min_moving_dist_m_ < 0.0f || cur_min_dist < metric_min_moving_dist_m_) {
+            metric_min_moving_dist_m_ = cur_min_dist;
+        }
+    }
+    if (standstill_active_) {
+        if (cur_min_dist >= 0.0f && (standstill_min_dist_m_ < 0.0f || cur_min_dist < standstill_min_dist_m_)) {
+            standstill_min_dist_m_ = cur_min_dist;
+        }
+        if (all_stopped && standstill_escort_stop_s_ < 0.0) {
+            standstill_escort_stop_s_ = std::max(0.0, now_s - standstill_active_start_s_);
+        }
+    }
+
+    // Standstill-gap FSM with hysteresis.
+    double standstill_wait_s = prev_standstill_timer_s;
+    if (!standstill_active_) {
+        if (player.speed_mps < kStandstillEnterSpeedMps) {
+            standstill_timer_s_ += clamped_dt;
+            standstill_wait_s = standstill_timer_s_;
+            if (standstill_timer_s_ >= kStandstillEnterDelayS) {
+                standstill_active_ = true;
+            }
+        } else {
+            standstill_timer_s_ = 0.0;
+        }
+    } else if (player.speed_mps >= kStandstillExitSpeedMps) {
+        standstill_wait_s = std::max(0.0, now_s - standstill_active_start_s_);
+        standstill_active_ = false;
+        standstill_timer_s_ = 0.0;
+    }
+
+    // Auto Calm / Cut-Up mood FSM.
+    const bool recent_weave = (now_s - last_weave_reversal_s_) <= kCutUpWeaveWindowS;
+    const char* mood_reason = "COOLDOWN";
+    double mood_dwell_s = prev_calm_dwell_s;
+    if (traffic_mood_ == TrafficMood::Calm) {
+        if (!standstill_active_ &&
+            (player.speed_mps >= kCutUpHighSpeedMps ||
+             (player.speed_mps >= kCutUpWeaveMinSpeedMps && recent_weave))) {
+            mood_reason = (player.speed_mps >= kCutUpHighSpeedMps) ? "SPEED" : "WEAVE";
+            traffic_mood_ = TrafficMood::CutUp;
+            calm_dwell_timer_s_ = 0.0;
+        }
+    } else {
+        if (player.speed_mps <= kCalmReturnMaxSpeedMps && !recent_weave) {
+            calm_dwell_timer_s_ += clamped_dt;
+            mood_dwell_s = calm_dwell_timer_s_;
+            if (calm_dwell_timer_s_ >= kCalmReturnDwellS) {
+                mood_reason = "COOLDOWN";
+                traffic_mood_ = TrafficMood::Calm;
+                calm_dwell_timer_s_ = 0.0;
+            }
+        } else {
+            calm_dwell_timer_s_ = 0.0;
+        }
+    }
+
+    if (traffic_mood_ != prev_mood || standstill_active_ != prev_standstill) {
+        // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+        last_mood_change_s_ = now_s;
+        if (standstill_active_ != prev_standstill) {
+            ++standstill_toggle_count_;
+            if (standstill_active_) {
+                standstill_active_start_s_ = now_s;
+                standstill_min_dist_m_ = cur_min_dist;
+                standstill_escort_stop_s_ = all_stopped ? 0.0 : -1.0;
+                if (diag) {
+                    char msg[192] = {};
+                    std::snprintf(
+                        msg, sizeof(msg),
+                        "Phase4Metric: STANDSTILL_ENTER wait_s=%.2f player_speed_mps=%.1f effective_dist_m=%.1f min_dist_m=%.1f min_config_dist_m=%.1f toggle_count=%d",
+                        standstill_wait_s, player.speed_mps, effective_companion_chase_distance_m(),
+                        standstill_min_dist_m_, config_.min_distance_m, standstill_toggle_count_);
+                    diag->log(LogLevel::Info, now_s, msg);
+                }
+            } else {
+                if (diag) {
+                    char msg[224] = {};
+                    std::snprintf(
+                        msg, sizeof(msg),
+                        "Phase4Metric: STANDSTILL_EXIT wait_s=%.2f player_speed_mps=%.1f effective_dist_m=%.1f min_dist_m=%.1f settled_dist_m=%.1f escort_stop_time_s=%.2f min_config_dist_m=%.1f toggle_count=%d",
+                        standstill_wait_s, player.speed_mps, effective_companion_chase_distance_m(),
+                        standstill_min_dist_m_, cur_min_dist, standstill_escort_stop_s_,
+                        config_.min_distance_m, standstill_toggle_count_);
+                    diag->log(LogLevel::Info, now_s, msg);
+                }
+            }
+        }
+        if (traffic_mood_ != prev_mood) {
+            if (diag) {
+                char msg[224] = {};
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "Phase4Metric: MOOD_CHANGE from=%s to=%s reason=%s player_speed_mps=%.1f peak_yaw_rad_s=%.2f has_reversal=%d dwell_s=%.2f effective_dist_m=%.1f first_tick=%d",
+                    traffic_mood_name(prev_mood), traffic_mood_name(traffic_mood_), mood_reason,
+                    player.speed_mps, peak_yaw_rad_s_, recent_weave ? 1 : 0, mood_dwell_s,
+                    effective_companion_chase_distance_m(),
+                    (drive_ticks_since_reset_ <= 1) ? 1 : 0);
+                diag->log(LogLevel::Info, now_s, msg);
+            }
+            peak_yaw_rad_s_ = 0.0f;
+        }
+        update_companion_chase_distance(units);
+        const bool want_racing = (!standstill_active_ && traffic_mood_ == TrafficMood::CutUp);
+        for (auto& u : units) {
+            if (u.state == UnitState::Escorting && !u.is_holding_stay &&
+                u.active_drive_kind == ActiveDriveKind::CompanionChase &&
+                u.vehicle.valid() && u.veh_racing_applied != want_racing) {
+                adapter_.set_vehicle_is_racing(u.vehicle, want_racing);
+                u.veh_racing_applied = want_racing;
+                // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+                ++metric_racing_toggles_;
+            }
+        }
+    }
+
+    // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+    if (diag && (now_s - last_summary_log_s_) >= 30.0) {
+        char msg[224] = {};
+        std::snprintf(
+            msg, sizeof(msg),
+            "Phase4Metric: DRIVE_SUMMARY trigger=PERIODIC dist_updates=%d racing_toggles=%d mood_chase_redispatches=%d min_moving_dist_m=%.1f min_config_dist_m=%.1f standstill_toggles=%d",
+            metric_dist_updates_, metric_racing_toggles_, metric_mood_chase_redispatches_,
+            metric_min_moving_dist_m_, config_.min_distance_m, standstill_toggle_count_);
+        diag->log(LogLevel::Info, now_s, msg);
+        metric_dist_updates_ = 0;
+        metric_racing_toggles_ = 0;
+        metric_mood_chase_redispatches_ = 0;
+        metric_min_moving_dist_m_ = -1.0f;
+        last_summary_log_s_ = now_s;
+    }
 }
 
 void DrivingController::clear_pack_order() noexcept {
@@ -222,11 +492,16 @@ void DrivingController::stop_companion_chase(ConvoyUnit& u, double now_s) {
 }
 
 void DrivingController::update_companion_chase_distance(std::vector<ConvoyUnit>& units) {
-    if (config_.min_distance_m <= 0.0f) return;
+    const float target_dist = effective_companion_chase_distance_m();
+    if (target_dist <= 0.0f) return;
     for (auto& u : units) {
         if (u.state == UnitState::Escorting && !u.is_holding_stay &&
-            u.active_drive_kind == ActiveDriveKind::CompanionChase && u.crew[0].valid()) {
-            adapter_.set_chase_ideal_pursuit_distance(u.crew[0], config_.min_distance_m);
+            u.active_drive_kind == ActiveDriveKind::CompanionChase && u.crew[0].valid() &&
+            std::fabs(target_dist - u.last_sent_pursuit_dist_m) > 0.01f) {
+            adapter_.set_chase_ideal_pursuit_distance(u.crew[0], target_dist);
+            u.last_sent_pursuit_dist_m = target_dist;
+            // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+            ++metric_dist_updates_;
         }
     }
 }
@@ -269,9 +544,15 @@ void DrivingController::refresh_vehicle_escort(
             (u.active_drive_style != chase_flags) ||
             ((u.active_drive_kind == ActiveDriveKind::CompanionChase) && is_drive_task_ended(u));
 
+        const float target_dist = effective_companion_chase_distance_m();
         if (need_dispatch) {
+            // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+            if (std::fabs(now_s - last_mood_change_s_) < 1e-6) {
+                ++metric_mood_chase_redispatches_;
+            }
             adapter_.task_vehicle_companion_follow(
-                driver, u.vehicle, target_ped, chase_flags, config_.min_distance_m);
+                driver, u.vehicle, target_ped, chase_flags, target_dist);
+            u.last_sent_pursuit_dist_m = target_dist;
             u.veh_racing_applied = true;
             u.active_drive_kind = ActiveDriveKind::CompanionChase;
             u.active_drive_target = target_ped;
@@ -285,12 +566,18 @@ void DrivingController::refresh_vehicle_escort(
                                    "dispatch_companion_chase");
             }
         }
-        if (player.speed_mps < kRacingOffSpeedMps && u.veh_racing_applied) {
-            adapter_.set_vehicle_is_racing(u.vehicle, false);
-            u.veh_racing_applied = false;
-        } else if (player.speed_mps >= kRacingOnSpeedMps && !u.veh_racing_applied) {
-            adapter_.set_vehicle_is_racing(u.vehicle, true);
-            u.veh_racing_applied = true;
+        const bool want_racing = (!standstill_active_ && traffic_mood_ == TrafficMood::CutUp);
+        if (u.veh_racing_applied != want_racing) {
+            adapter_.set_vehicle_is_racing(u.vehicle, want_racing);
+            u.veh_racing_applied = want_racing;
+            // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+            ++metric_racing_toggles_;
+        }
+        if (target_dist > 0.0f && std::fabs(target_dist - u.last_sent_pursuit_dist_m) > 0.01f) {
+            adapter_.set_chase_ideal_pursuit_distance(driver, target_dist);
+            u.last_sent_pursuit_dist_m = target_dist;
+            // TEMPORARY Phase 4 diagnostic metrics — remove before commit.
+            ++metric_dist_updates_;
         }
         return;
     }

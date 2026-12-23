@@ -307,19 +307,6 @@ std::vector<ParkedSpotCandidate> ViceHookNativeAdapter::find_parked_ambient_vehi
 
     std::vector<ParkedSpotCandidate> out;
     int pool = 0;
-    int in_range = 0;
-    int rej_z = 0;
-    float sample_dz = 0.0f;
-    int rej_drv = 0;
-    int rej_pop = 0;
-    uint32_t sample_pop = 0;
-    int rej_spd = 0;
-    float sample_spd = 0.0f;
-    int rej_seat = 0;
-    int rej_pass = 0;
-    int sample_pass = 0;
-    int rej_boat = 0;
-    int rej_train = 0;
 
     const Entity me = PLAYER::PLAYER_PED_ID();
     const Entity my_veh = (me.valid() && ENTITY::DOES_ENTITY_EXIST(me))
@@ -345,54 +332,41 @@ std::vector<ParkedSpotCandidate> ViceHookNativeAdapter::find_parked_ambient_vehi
             const float dy = pos.y - center.y;
             const float dist = std::sqrt(dx * dx + dy * dy);
             if (dist < min_dist_m || dist > max_dist_m) continue;
-            ++in_range;
 
             const float dz = pos.z - center.z;
             if (std::fabs(dz) > kMaxSameLevelDeltaZM) {
-                if (rej_z == 0) sample_dz = dz;
-                ++rej_z;
                 continue;
             }
 
             if (VEHICLE::IS_VEHICLE_DRIVEABLE(v, FALSE, FALSE) == FALSE) {
-                ++rej_drv;
                 continue;
             }
 
             // GTA VI v1.0.2.1: IS_ENTITY_A_MISSION_ENTITY is TRUE for all ambient cars; allow pop 1..6 (7=mission, 8=delivery/scene).
             const uint32_t pop = static_cast<uint32_t>(ENTITY::GET_ENTITY_POPULATION_TYPE(v));
             if (!is_allowed_parked_pop_type(pop)) {
-                if (rej_pop == 0) sample_pop = pop;
-                ++rej_pop;
                 continue;
             }
 
             const float spd = ENTITY::GET_ENTITY_SPEED(v);
             if (spd >= 0.5f) {
-                if (rej_spd == 0) sample_spd = spd;
-                ++rej_spd;
                 continue;
             }
 
             if (VEHICLE::IS_VEHICLE_SEAT_FREE(v, -1) == FALSE) {
-                ++rej_seat;
                 continue;
             }
 
             const int pass = VEHICLE::GET_VEHICLE_NUMBER_OF_PASSENGERS(v);
             if (pass != 0) {
-                if (rej_pass == 0) sample_pass = pass;
-                ++rej_pass;
                 continue;
             }
 
             const uint64_t model = get_entity_model64(v);
             if (is_model_boat64(model)) {
-                ++rej_boat;
                 continue;
             }
             if (is_model_train64(model)) {
-                ++rej_train;
                 continue;
             }
 
@@ -400,12 +374,6 @@ std::vector<ParkedSpotCandidate> ViceHookNativeAdapter::find_parked_ambient_vehi
         }
     }
 
-    char msg[192] = {};
-    std::snprintf(
-        msg, sizeof(msg),
-        "ParkedScan: pool=%d in_range=%d z=%d(sample=%.1f) drv=%d pop=%d(sample=%u) spd=%d(sample=%.1f) seat=%d pass=%d(sample=%d) boat=%d train=%d kept=%zu",
-        pool, in_range, rej_z, sample_dz, rej_drv, rej_pop, sample_pop, rej_spd, sample_spd, rej_seat, rej_pass, sample_pass, rej_boat, rej_train, out.size());
-    diag_.log(LogLevel::Info, 0.0, msg);
     return out;
 }
 

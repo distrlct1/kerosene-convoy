@@ -1,9 +1,10 @@
 # Progress (v0.0.1)
 
 ## Baseline Status
-- Current branch: `feat/dynamic-pack-ordering` at `1715064` (branched from `main` at `7af1b74`).
+- Current branch: `feat/phase4-traffic-mood` (Phase 4 standstill gap & auto `Calm`/`Cut-Up` mood atop `main`).
 - Build: `build.bat` builds `build\ViceHook.lib`, `build\selftest.exe`, `build\ConvoyEscort.asi`, and runs `build\selftest.exe` automatically in step `[4/4]`.
-- Offline tests: `build\selftest.exe` prints pass/fail test count summary (20/20 passing).
+- Offline tests: `build\selftest.exe` prints pass/fail test count summary (21/21 passing).
+- Implemented Phase 4 standstill gap (`+3.0 m` on `< 1.0 m/s` for `>= 0.5 s`, exit `>= 2.5 m/s`) and auto `Calm`/`Cut-Up` traffic mood (`CutUp` on `>= 20.0 m/s` or `>= 10.0 m/s` + yaw-rate sign reversal `>= 0.25 rad/s` within `2.5 s`; `Calm` return after `>= 3.0 s` dwell at `<= 14.0 m/s`, `+2.0 m` buffer, `SET_VEHICLE_IS_RACING(false)`). Removed temporary Phase 3 `ParkedScan:` log from `src/vicehook_adapter.cpp`.
 - Added same-level Z filter (`kMaxSameLevelDeltaZM = 2.5f`) in `find_parked_ambient_vehicles()` (with `z=` reject counter in `ParkedScan:`) and `regroup_surviving_units_near()` lot clustering.
 - Fixed `delete_ambient_vehicle()` same-frame check (`!ref.valid() || !DOES_ENTITY_EXIST(e)`), matched Kerosene `-1.0f` trailing float in `SET_ENTITY_COORDS_NO_OFFSET`, and capped `regroup_surviving_units_near()` at `kMaxSkippedDeletes = 3` so repeated failures never wipe a lot.
 - Added shared `ConvoyBrain::execute_grouped_regroup()` + `trigger_regroup_now()`, extended `FleetManager::RegroupResult` counts, extracted `is_allowed_parked_pop_type()` (`1..6`), wired `ConvoyController::test_regroup_nearby()`, and added `Test Parked-Car Swap` in `Advanced / Debug` (15 static pages).

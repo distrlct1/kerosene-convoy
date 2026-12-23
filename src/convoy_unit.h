@@ -56,6 +56,7 @@ struct ConvoyUnit {
     Vec3 active_waypoint_dest{};
     int active_waypoint_pace = 0;
     float last_sent_speed_mps = -1.0f;
+    float last_sent_pursuit_dist_m = -1.0f;
     double last_speed_update_s = -10.0;
     bool driver_profile_dirty = true;
     bool pending_vehicle_spawn = false;
