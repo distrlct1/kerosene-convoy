@@ -555,9 +555,10 @@ void ViceHookNativeAdapter::set_ped_combat_stats(const EntityRef& ped, float acc
     PED::SET_PED_COMBAT_ABILITY(to_vh(ped), 2);
 }
 
-void ViceHookNativeAdapter::give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered) {
+void ViceHookNativeAdapter::give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered,
+                                                   int slot_index, int crew_index) {
     if (!ped.valid() || weapon_key == 0) return;
-    spawner_.give_weapon_async(ped, weapon_key, holstered);
+    spawner_.give_weapon_async(ped, weapon_key, holstered, slot_index, crew_index);
 }
 
 void ViceHookNativeAdapter::set_ped_holstered(const EntityRef& ped, bool holstered) {
@@ -572,6 +573,11 @@ void ViceHookNativeAdapter::set_ped_holstered(const EntityRef& ped, bool holster
     }
 }
 
+void ViceHookNativeAdapter::register_target(const EntityRef& ped, const EntityRef& target) {
+    if (!ped.valid() || !target.valid()) return;
+    PED::REGISTER_TARGET(to_vh(ped), to_vh(target), TRUE);
+}
+
 void ViceHookNativeAdapter::task_combat_ped(const EntityRef& ped, const EntityRef& target) {
     if (!ped.valid() || !target.valid()) return;
     TASK::TASK_COMBAT_PED(to_vh(ped), to_vh(target), 0, 0, 0, 0);
@@ -580,6 +586,26 @@ void ViceHookNativeAdapter::task_combat_ped(const EntityRef& ped, const EntityRe
 void ViceHookNativeAdapter::task_driveby_target(const EntityRef& ped, const EntityRef& target) {
     if (!ped.valid() || !target.valid()) return;
     TASK::TASK_VEHICLE_SHOOT_AT_PED(to_vh(ped), to_vh(target), 1.0f);
+}
+
+void ViceHookNativeAdapter::task_drive_by(const EntityRef& ped, const EntityRef& target, float range_m) {
+    if (!ped.valid() || !target.valid()) return;
+    // Pass neutral defaults for p5-p7 (no verified firing-pattern hash exists in Kerosene).
+    TASK::TASK_DRIVE_BY(to_vh(ped), to_vh(target), Entity{}, Vector3{0.0f, 0.0f, 0.0f}, range_m, 0, FALSE, 0u);
+}
+
+bool ViceHookNativeAdapter::is_ped_shooting(const EntityRef& ped) {
+    if (!ped.valid()) return false;
+    const Entity p = to_vh(ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(p)) return false;
+    return PED::IS_PED_SHOOTING(p) != FALSE;
+}
+
+void ViceHookNativeAdapter::set_vehicle_influences_wanted_level(const EntityRef& veh, bool influences) {
+    if (!veh.valid()) return;
+    const Entity v = to_vh(veh);
+    if (!ENTITY::DOES_ENTITY_EXIST(v)) return;
+    VEHICLE::SET_VEHICLE_INFLUENCES_WANTED_LEVEL(v, influences ? TRUE : FALSE);
 }
 
 float ViceHookNativeAdapter::get_entity_health_ratio(const EntityRef& e) {

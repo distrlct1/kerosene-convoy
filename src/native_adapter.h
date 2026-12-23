@@ -167,10 +167,21 @@ public:
     // Combat, weapons, relationships
     virtual void setup_ally_relationships(const EntityRef& ped, bool friendly_fire) = 0;
     virtual void set_ped_combat_stats(const EntityRef& ped, float accuracy_0_100, float range_m) = 0;
-    virtual void give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered) = 0;
+    virtual void give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered,
+                                        int slot_index = -1, int crew_index = -1) = 0;
     virtual void set_ped_holstered(const EntityRef& ped, bool holstered) = 0;
+    virtual void register_target(const EntityRef& ped, const EntityRef& target) { (void)ped; (void)target; }
     virtual void task_combat_ped(const EntityRef& ped, const EntityRef& target) = 0;
     virtual void task_driveby_target(const EntityRef& ped, const EntityRef& target) = 0;
+    virtual void task_drive_by(const EntityRef& ped, const EntityRef& target, float range_m) {
+        (void)range_m;
+        task_driveby_target(ped, target);
+    }
+    virtual bool is_ped_shooting(const EntityRef& ped) { (void)ped; return false; }
+    virtual void set_vehicle_influences_wanted_level(const EntityRef& veh, bool influences) {
+        (void)veh;
+        (void)influences;
+    }
 
     // Durability & state hygiene (must cleanly revert on disable/dismiss/unload!)
     virtual float get_entity_health_ratio(const EntityRef& e) = 0;

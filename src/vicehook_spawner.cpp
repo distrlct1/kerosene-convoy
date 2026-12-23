@@ -12,6 +12,7 @@
 #include "nativecaller.h"
 #include "natives.h"
 
+#include <cstdio>
 #include <memory>
 
 namespace convoy {
@@ -67,10 +68,23 @@ void KEROSENE_CALL spawn_worker_job(void* user) {
 }
 
 struct ArmJobPayload {
+    const KeroseneApiV1* api = nullptr;
     EntityRef ped;
     uint32_t weapon_key = 0;
     bool holstered = false;
+    int slot_index = -1;
+    int crew_index = -1;
 };
+
+void log_arm_result(const KeroseneApiV1* api, int slot_index, int crew_index,
+                    uint32_t weapon_key, uint32_t equipped, bool ok) {
+    if (!api || !KEROSENE_API_HAS(api, log)) return;
+    char msg[128] = {};
+    std::snprintf(msg, sizeof(msg),
+                  "Phase5: ARMED slot=%d crew=%d weapon=0x%08X equipped=0x%08X ok=%d",
+                  slot_index, crew_index, weapon_key, equipped, ok ? 1 : 0);
+    api->log(api->context, KEROSENE_LOG_INFO, msg);
+}
 
 uint32_t get_current_weapon_hash(Entity p) {
     alignas(16) uint64_t out[2] = {};
@@ -82,11 +96,20 @@ void KEROSENE_CALL arm_worker_job(void* user) {
     std::unique_ptr<ArmJobPayload> job(static_cast<ArmJobPayload*>(user));
     if (!job || !job->ped.valid() || job->weapon_key == 0) return;
     const Entity p = to_vh(job->ped);
-    if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) return;
+    if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) {
+        log_arm_result(job->api, job->slot_index, job->crew_index, job->weapon_key, 0u, false);
+        return;
+    }
 
     // ViceHook giveWeapon wraps VI_GIVE_ITEM_TO_PED_ASYNC (0xF6B90B9A3B4F8493ull) with task token/pin/unpin on script fibers.
-    if (giveWeapon(p, job->weapon_key) == FALSE) return;
-    if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) return;
+    if (giveWeapon(p, job->weapon_key) == FALSE) {
+        log_arm_result(job->api, job->slot_index, job->crew_index, job->weapon_key, 0u, false);
+        return;
+    }
+    if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) {
+        log_arm_result(job->api, job->slot_index, job->crew_index, job->weapon_key, 0u, false);
+        return;
+    }
 
     const uint32_t ammo = WEAPON::GET_PED_AMMO_TYPE_FROM_WEAPON(p, job->weapon_key);
     if (ammo != 0) {
@@ -98,18 +121,29 @@ void KEROSENE_CALL arm_worker_job(void* user) {
 
     if (job->holstered) {
         WEAPON::SET_CURRENT_PED_WEAPON(p, kWeaponUnarmedHash, TRUE, 0, FALSE, FALSE, 0);
+        const uint32_t eq = get_current_weapon_hash(p);
+        log_arm_result(job->api, job->slot_index, job->crew_index, job->weapon_key, eq, eq == kWeaponUnarmedHash);
         return;
     }
 
     // Retry equip up to 4 times (mirrors Kerosene weapons.cpp:1351-1360).
     for (int i = 0; i < 4; ++i) {
-        if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) return;
+        if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) {
+            log_arm_result(job->api, job->slot_index, job->crew_index, job->weapon_key, 0u, false);
+            return;
+        }
         WEAPON::SET_CURRENT_PED_WEAPON(p, job->weapon_key, TRUE, 0, FALSE, FALSE, 0);
         for (int f = 0; f < 15; ++f) {
-            if (get_current_weapon_hash(p) == job->weapon_key) return;
+            const uint32_t eq = get_current_weapon_hash(p);
+            if (eq == job->weapon_key) {
+                log_arm_result(job->api, job->slot_index, job->crew_index, job->weapon_key, eq, true);
+                return;
+            }
             WAIT(0);
         }
     }
+    const uint32_t final_eq = get_current_weapon_hash(p);
+    log_arm_result(job->api, job->slot_index, job->crew_index, job->weapon_key, final_eq, final_eq == job->weapon_key);
 }
 
 } // namespace
@@ -229,14 +263,18 @@ ModelKey ViceHookSpawner::resolve_model_key(const char* name) {
     return 0;
 }
 
-bool ViceHookSpawner::give_weapon_async(const EntityRef& ped, ModelKey weapon_key, bool holstered) {
+bool ViceHookSpawner::give_weapon_async(const EntityRef& ped, ModelKey weapon_key, bool holstered,
+                                       int slot_index, int crew_index) {
     if (!api_ || !KEROSENE_API_HAS(api_, post_job) || !ped.valid() || weapon_key == 0) {
         return false;
     }
     auto payload = std::make_unique<ArmJobPayload>();
+    payload->api = api_;
     payload->ped = ped;
     payload->weapon_key = static_cast<uint32_t>(weapon_key);
     payload->holstered = holstered;
+    payload->slot_index = slot_index;
+    payload->crew_index = crew_index;
     if (api_->post_job(api_->context, "Convoy arm ped", arm_worker_job, payload.get()) != KEROSENE_OK) {
         return false;
     }

@@ -7,8 +7,10 @@
 namespace convoy {
 namespace {
 
-constexpr double kTaskRefreshIntervalS = 0.20; // ~5 Hz round-robin per unit (non-driving tasks)
-constexpr double kCombatChaseIntervalS = 1.0;  // Guard TASK_VEHICLE_CHASE in CombatInVehicle
+constexpr double kCombatTaskCooldownS     = 2.5;  // Min re-task interval on steady threat
+constexpr double kCombatChaseIntervalS    = 1.0;  // Independent TASK_VEHICLE_CHASE timer
+constexpr double kFollowCombatLogIntervalS = 5.0; // Throttle FOLLOW_COMBAT telemetry per slot
+constexpr double kShootCheckIntervalS     = 2.0;  // Throttle SHOOT_CHECK telemetry per slot
 
 } // namespace
 
@@ -42,6 +44,7 @@ EntityRef CombatController::evaluate_threat(const Vec3& unit_pos) const {
 }
 
 EntityRef CombatController::evaluate_threat(
+    ConvoyUnit& u,
     const Vec3& unit_pos,
     const std::vector<ConvoyUnit>& units,
     const PlayerSnapshot& player,
@@ -62,8 +65,8 @@ EntityRef CombatController::evaluate_threat(
         } else if (config_.roe_posture == RoePosture::Defensive || config_.roe_posture == RoePosture::Aggressive) {
             std::vector<EntityRef> exclude;
             if (player.ped.valid()) exclude.push_back(player.ped);
-            for (const auto& u : units) {
-                for (const auto& p : u.crew) {
+            for (const auto& unit : units) {
+                for (const auto& p : unit.crew) {
                     if (p.valid()) exclude.push_back(p);
                 }
             }
@@ -79,16 +82,9 @@ EntityRef CombatController::evaluate_threat(
         }
     }
 
-    if (active_threat.valid()) {
-        if (active_threat != last_engaged_threat_) {
-            last_engaged_threat_ = active_threat;
-            char tmsg[96];
-            std::snprintf(tmsg, sizeof(tmsg), "Phase5: THREAT_ENGAGE roe=%s wanted=%d",
-                          to_string(config_.roe_posture), wanted);
-            diag_.log(LogLevel::Info, now_s, tmsg);
-        }
-    } else {
-        last_engaged_threat_ = EntityRef{};
+    if (!active_threat.valid()) {
+        u.last_engaged_threat = EntityRef{};
+        u.last_shooting_state = -1;
     }
     return active_threat;
 }
@@ -122,10 +118,19 @@ void CombatController::refresh_combat(
     const PlayerSnapshot& /*player*/,
     const EntityRef& threat,
     bool in_vehicle,
-    double /*now_s*/) {
+    double now_s) {
 
     if (!threat.valid()) return;
     if (config_.protect_story_leads && adapter_.is_story_lead(threat)) return;
+
+    const bool target_changed = (threat != u.last_engaged_threat);
+    if (!target_changed && (now_s - u.last_combat_task_s) < kCombatTaskCooldownS) {
+        return;
+    }
+
+    const bool use_drive_by = (config_.driveby_native != "shoot_at_ped");
+    const uint32_t target_low32 = static_cast<uint32_t>(threat.a & 0xFFFFFFFFull);
+    const int wanted = (last_wanted_level_ >= 0) ? last_wanted_level_ : adapter_.get_player_wanted_level();
 
     for (int k = 0; k < kMaxCrewPerSlot; ++k) {
         const EntityRef p = u.crew[k];
@@ -133,13 +138,30 @@ void CombatController::refresh_combat(
         if (k == 0 && config_.disembark_policy == DisembarkPolicy::NeverLeaveDriver && in_vehicle) {
             continue;
         }
+        adapter_.register_target(p, threat);
+        const char* native_name = "TASK_COMBAT_PED";
         if (in_vehicle && config_.vehicle_driveby) {
-            adapter_.task_driveby_target(p, threat);
+            if (use_drive_by) {
+                adapter_.task_drive_by(p, threat, config_.engagement_range_m);
+                native_name = "TASK_DRIVE_BY";
+            } else {
+                adapter_.task_driveby_target(p, threat);
+                native_name = "TASK_VEHICLE_SHOOT_AT_PED";
+            }
         } else {
             adapter_.task_combat_ped(p, threat);
         }
+        char tmsg[144];
+        std::snprintf(tmsg, sizeof(tmsg),
+                      "Phase5: THREAT_ENGAGE slot=%d crew=%d target=0x%08X roe=%s wanted=%d native=%s",
+                      u.slot_index + 1, k, target_low32,
+                      to_string(config_.roe_posture), wanted, native_name);
+        diag_.log(LogLevel::Info, now_s, tmsg);
         if (!config_.all_guards_engage) break;
     }
+
+    u.last_engaged_threat = threat;
+    u.last_combat_task_s = now_s;
 }
 
 void CombatController::tick_holding_post(
@@ -171,6 +193,7 @@ void CombatController::tick_holding_post(
 void CombatController::tick_combat_in_vehicle(
     ConvoyUnit& u,
     const PlayerSnapshot& player,
+    const std::vector<ConvoyUnit>& units,
     const EntityRef& active_threat,
     double now_s,
     const TransitionFn& transition) {
@@ -188,24 +211,50 @@ void CombatController::tick_combat_in_vehicle(
         transition(u, UnitState::CombatOnFoot, now_s);
         return;
     }
-    if ((now_s - u.last_task_refresh_s) >= kTaskRefreshIntervalS) {
-        refresh_combat(u, player, active_threat, true, now_s);
-        if (config_.chase_hostile_vehicles && u.slot_index == 0 && u.crew[0].valid()) {
-            const bool need_chase =
-                (u.active_drive_kind != ActiveDriveKind::Chase) ||
-                (u.active_drive_target != active_threat) ||
-                ((now_s - u.last_task_refresh_s) >= kCombatChaseIntervalS);
-            if (need_chase) {
-                adapter_.task_vehicle_chase(u.crew[0], active_threat);
-                u.active_drive_kind = ActiveDriveKind::Chase;
-                u.active_drive_target = active_threat;
-                if (trace_.enabled() && u.vehicle.valid()) {
-                    trace_.record_call(now_s, u.slot_index, "TASK_VEHICLE_CHASE", active_threat.a, 0.0f, 0u,
-                                       adapter_.get_entity_speed_mps(u.vehicle), u.distance_to_leader_m, "combat_chase");
-                }
+
+    refresh_combat(u, player, active_threat, true, now_s);
+
+    // Preserve vehicle escort driving during combat (or run independent chase timer).
+    if (config_.chase_hostile_vehicles && u.slot_index == 0 && u.crew[0].valid()) {
+        const bool need_chase =
+            (u.active_drive_kind != ActiveDriveKind::Chase) ||
+            (u.active_drive_target != active_threat) ||
+            ((now_s - u.last_chase_refresh_s) >= kCombatChaseIntervalS);
+        if (need_chase) {
+            adapter_.task_vehicle_chase(u.crew[0], active_threat);
+            u.active_drive_kind = ActiveDriveKind::Chase;
+            u.active_drive_target = active_threat;
+            u.last_chase_refresh_s = now_s;
+            if (trace_.enabled() && u.vehicle.valid()) {
+                trace_.record_call(now_s, u.slot_index, "TASK_VEHICLE_CHASE", active_threat.a, 0.0f, 0u,
+                                   adapter_.get_entity_speed_mps(u.vehicle), u.distance_to_leader_m, "combat_chase");
             }
         }
-        u.last_task_refresh_s = now_s;
+    } else if (player.in_vehicle && u.vehicle.valid() && u.crew[0].valid()) {
+        driving_.refresh_vehicle_escort(u, player, units, now_s);
+        if ((now_s - u.last_follow_combat_log_s) >= kFollowCombatLogIntervalS) {
+            char fmsg[64];
+            std::snprintf(fmsg, sizeof(fmsg), "Phase5: FOLLOW_COMBAT slot=%d", u.slot_index + 1);
+            diag_.log(LogLevel::Info, now_s, fmsg);
+            u.last_follow_combat_log_s = now_s;
+        }
+    }
+
+    bool any_shooting = false;
+    for (const auto& p : u.crew) {
+        if (p.valid() && !adapter_.entity_is_dead(p) && adapter_.is_ped_shooting(p)) {
+            any_shooting = true;
+            break;
+        }
+    }
+    const int shooting = any_shooting ? 1 : 0;
+    if (shooting != u.last_shooting_state || (now_s - u.last_shoot_check_s) >= kShootCheckIntervalS) {
+        char smsg[64];
+        std::snprintf(smsg, sizeof(smsg), "Phase5: SHOOT_CHECK slot=%d shooting=%d",
+                      u.slot_index + 1, shooting);
+        diag_.log(LogLevel::Info, now_s, smsg);
+        u.last_shooting_state = shooting;
+        u.last_shoot_check_s = now_s;
     }
 }
 
@@ -222,9 +271,24 @@ void CombatController::tick_combat_on_foot(
         else transition(u, UnitState::FollowingOnFoot, now_s);
         return;
     }
-    if ((now_s - u.last_task_refresh_s) >= kTaskRefreshIntervalS) {
-        refresh_combat(u, player, active_threat, false, now_s);
-        u.last_task_refresh_s = now_s;
+
+    refresh_combat(u, player, active_threat, false, now_s);
+
+    bool any_shooting = false;
+    for (const auto& p : u.crew) {
+        if (p.valid() && !adapter_.entity_is_dead(p) && adapter_.is_ped_shooting(p)) {
+            any_shooting = true;
+            break;
+        }
+    }
+    const int shooting = any_shooting ? 1 : 0;
+    if (shooting != u.last_shooting_state || (now_s - u.last_shoot_check_s) >= kShootCheckIntervalS) {
+        char smsg[64];
+        std::snprintf(smsg, sizeof(smsg), "Phase5: SHOOT_CHECK slot=%d shooting=%d",
+                      u.slot_index + 1, shooting);
+        diag_.log(LogLevel::Info, now_s, smsg);
+        u.last_shooting_state = shooting;
+        u.last_shoot_check_s = now_s;
     }
 }
 

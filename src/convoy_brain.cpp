@@ -35,10 +35,16 @@ ConvoyBrain::ConvoyBrain(INativeAdapter& adapter, Diagnostics& diag, ConvoyConfi
 
 void ConvoyBrain::transition(ConvoyUnit& u, UnitState next, double now_s) {
     if (u.state == next) return;
-    u.prev_state = u.state;
+    const UnitState prev = u.state;
+    u.prev_state = prev;
     u.state = next;
     u.last_task_refresh_s = now_s - 10.0; // Force immediate task issue on entry
-    driving_.reset_drive_tracking(u, now_s);
+    const bool keep_escort_drive =
+        (prev == UnitState::Escorting && next == UnitState::CombatInVehicle) ||
+        (prev == UnitState::CombatInVehicle && next == UnitState::Escorting);
+    if (!keep_escort_drive) {
+        driving_.reset_drive_tracking(u, now_s);
+    }
 }
 
 void ConvoyBrain::deploy_all(double now_s) {
@@ -421,6 +427,36 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
 void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double dt_s, double now_s) {
     if (u.state == UnitState::Spawning || u.state == UnitState::Dismissed) return;
 
+    // Dead-driver detection: promote surviving passenger or clear so slot respawns/relinks cleanly.
+    if (u.crew[0].valid() && (!adapter_.entity_exists(u.crew[0]) || adapter_.entity_is_dead(u.crew[0]))) {
+        int surviving_crew = 0;
+        int promote_idx = -1;
+        for (int k = 1; k < kMaxCrewPerSlot; ++k) {
+            if (u.crew[k].valid() && adapter_.entity_exists(u.crew[k]) && !adapter_.entity_is_dead(u.crew[k])) {
+                ++surviving_crew;
+                if (promote_idx < 0) promote_idx = k;
+            }
+        }
+        char dmsg[96];
+        std::snprintf(dmsg, sizeof(dmsg),
+                      "Phase5: GUARD_DEAD slot=%d crew=0 surviving_crew=%d",
+                      u.slot_index + 1, surviving_crew);
+        diag_.log(LogLevel::Info, now_s, dmsg);
+        if (promote_idx >= 1) {
+            u.crew[0] = u.crew[promote_idx];
+            u.crew_armed[0] = u.crew_armed[promote_idx];
+            u.crew[promote_idx] = EntityRef{};
+            u.crew_armed[promote_idx] = false;
+            if (u.vehicle.valid() && adapter_.entity_exists(u.vehicle)) {
+                adapter_.task_warp_into_vehicle(u.crew[0], u.vehicle, adapter_.constants().seat_driver);
+            }
+            driving_.reset_drive_tracking(u, now_s);
+        } else {
+            u.crew[0] = EntityRef{};
+            u.crew_armed[0] = false;
+        }
+    }
+
     // Alive crew count & vehicle validation
     int alive = 0;
     for (const auto& p : u.crew) {
@@ -464,7 +500,7 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
     }
 
     // Threat evaluation (respects ROE & story-lead protection)
-    const EntityRef active_threat = combat_.evaluate_threat(unit_pos, units_, player, now_s);
+    const EntityRef active_threat = combat_.evaluate_threat(u, unit_pos, units_, player, now_s);
 
     auto tr = [this](ConvoyUnit& unit, UnitState next, double t) {
         transition(unit, next, t);
@@ -526,7 +562,7 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
             break;
 
         case UnitState::CombatInVehicle:
-            combat_.tick_combat_in_vehicle(u, player, active_threat, now_s, tr);
+            combat_.tick_combat_in_vehicle(u, player, units_, active_threat, now_s, tr);
             break;
 
         case UnitState::CombatOnFoot:

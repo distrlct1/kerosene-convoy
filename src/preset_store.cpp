@@ -115,6 +115,7 @@ std::string serialize_presets_ini(const std::vector<NamedPreset>& presets) {
         os << "confirm_kill_on_takedown=" << (c.confirm_kill_on_takedown ? 1 : 0) << "\n";
         os << "disembark_policy=" << to_string(c.disembark_policy) << "\n";
         os << "vehicle_driveby=" << (c.vehicle_driveby ? 1 : 0) << "\n";
+        os << "driveby_native=" << c.driveby_native << "\n";
         os << "chase_hostile_vehicles=" << (c.chase_hostile_vehicles ? 1 : 0) << "\n";
         os << "veh_auto_repair=" << (c.veh_auto_repair ? 1 : 0) << "\n";
         os << "veh_indestructible=" << (c.veh_indestructible ? 1 : 0) << "\n";
@@ -264,6 +265,7 @@ bool parse_presets_ini(const std::string& text, std::vector<NamedPreset>& out) {
             else if (key == "confirm_kill_on_takedown") c.confirm_kill_on_takedown = parse_bool(val, c.confirm_kill_on_takedown);
             else if (key == "disembark_policy") c.disembark_policy = parse_disembark_policy(val);
             else if (key == "vehicle_driveby") c.vehicle_driveby = parse_bool(val, c.vehicle_driveby);
+            else if (key == "driveby_native") c.driveby_native = (val == "shoot_at_ped") ? "shoot_at_ped" : "drive_by";
             else if (key == "chase_hostile_vehicles") c.chase_hostile_vehicles = parse_bool(val, c.chase_hostile_vehicles);
             else if (key == "veh_auto_repair") c.veh_auto_repair = parse_bool(val, c.veh_auto_repair);
             else if (key == "veh_indestructible") c.veh_indestructible = parse_bool(val, c.veh_indestructible);

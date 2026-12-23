@@ -130,9 +130,14 @@ public:
     bool mock_fading = false;
     int combat_calls = 0;
     int driveby_calls = 0;
+    int drive_by_native_calls = 0;
+    int register_target_calls = 0;
+    int influences_wanted_calls = 0;
+    std::map<uint64_t, bool> mock_ped_shooting;
     int setup_ally_calls = 0;
     int arm_calls = 0;
     convoy::ModelKey last_armed_weapon = 0;
+    std::map<int, convoy::ModelKey> last_armed_by_crew;
     bool last_armed_holstered = false;
     int holster_calls = 0;
     bool last_holstered_state = false;
@@ -423,17 +428,28 @@ public:
 
     void setup_ally_relationships(const convoy::EntityRef&, bool) override { ++setup_ally_calls; }
     void set_ped_combat_stats(const convoy::EntityRef&, float, float) override {}
-    void give_and_select_weapon(const convoy::EntityRef&, convoy::ModelKey wk, bool holstered) override {
+    void give_and_select_weapon(const convoy::EntityRef&, convoy::ModelKey wk, bool holstered,
+                                int = -1, int crew_index = -1) override {
         ++arm_calls;
         last_armed_weapon = wk;
         last_armed_holstered = holstered;
+        if (crew_index >= 0) last_armed_by_crew[crew_index] = wk;
     }
     void set_ped_holstered(const convoy::EntityRef&, bool holstered) override {
         ++holster_calls;
         last_holstered_state = holstered;
     }
+    void register_target(const convoy::EntityRef&, const convoy::EntityRef&) override { ++register_target_calls; }
     void task_combat_ped(const convoy::EntityRef&, const convoy::EntityRef&) override { ++combat_calls; }
     void task_driveby_target(const convoy::EntityRef&, const convoy::EntityRef&) override { ++driveby_calls; }
+    void task_drive_by(const convoy::EntityRef&, const convoy::EntityRef&, float) override { ++drive_by_native_calls; }
+    bool is_ped_shooting(const convoy::EntityRef& ped) override {
+        auto it = mock_ped_shooting.find(ped.a);
+        return it != mock_ped_shooting.end() && it->second;
+    }
+    void set_vehicle_influences_wanted_level(const convoy::EntityRef&, bool on) override {
+        if (on) ++influences_wanted_calls;
+    }
 
     float get_entity_health_ratio(const convoy::EntityRef&) override { return 1.0f; }
     void set_ped_godmode(const convoy::EntityRef&, bool) override {}
@@ -3166,7 +3182,8 @@ void test_phase5_combat_escort() {
         CHECK(brain.unit(0).crew[0].valid(), "non-cop ped assigned to crew");
         CHECK(saw_law_strip && saw_arm_queued, "logs LAW_STRIPPED and ARM_QUEUED on spawn");
         CHECK(adapter.arm_calls == 1, "one-shot arming called exactly once on spawn");
-        CHECK(adapter.last_armed_weapon == loadout_weapon_key(CombatLoadout::Assault), "arms default Assault hash");
+        CHECK(adapter.last_armed_weapon == kWeaponDriverPistolHash, "driver seat arms Klose K17 pistol (0x5875B5DC)");
+        CHECK(adapter.influences_wanted_calls >= 1, "escort vehicle enables SET_VEHICLE_INFLUENCES_WANTED_LEVEL");
 
         // Tick repeatedly: must NOT re-arm per tick.
         for (int i = 0; i < 10; ++i) { now += 0.2; brain.tick(0.2, now); }
@@ -3178,9 +3195,10 @@ void test_phase5_combat_escort() {
         controller.set_weapons_holstered(false);
         CHECK(!cfg.weapons_holstered && adapter.holster_calls == 2 && !adapter.last_holstered_state, "unholster clears unarmed state");
 
-        // Changing loadout re-arms active crew once with the new verified hash.
+        // Changing loadout re-arms active driver with pistol (0x5875B5DC) for drive-by compatibility.
         controller.set_combat_loadout(CombatLoadout::Shotgun);
-        CHECK(adapter.arm_calls == 2 && adapter.last_armed_weapon == 0x2E40179Cu, "loadout change re-arms with Shotgun hash");
+        CHECK(adapter.arm_calls == 2 && adapter.last_armed_weapon == kWeaponDriverPistolHash,
+              "loadout change keeps driver on Klose K17 pistol");
 
         // Threat & wanted filtering
         EntityRef dead_ped{301, 0};
@@ -3208,10 +3226,189 @@ void test_phase5_combat_escort() {
         // Wanted > 0 + Defensive: engages cop ped and logs THREAT_ENGAGE once.
         adapter.mock_wanted_level = 3;
         const int engage_before = engage_log_count;
-        now += 0.2; brain.tick(0.2, now);
+        now += 0.2; brain.tick(0.2, now); // Escorting -> CombatInVehicle
+        now += 0.2; brain.tick(0.2, now); // Engage threat
         CHECK(engage_log_count == engage_before + 1, "logs THREAT_ENGAGE on hostile cop while wanted");
         now += 0.2; brain.tick(0.2, now);
         CHECK(engage_log_count == engage_before + 1, "same threat does not spam THREAT_ENGAGE");
+    }
+}
+
+void test_phase5_v2_regressions() {
+    using namespace convoy;
+
+    // 1. Per-unit threat tracking, >=2.5s cooldown, immediate re-task on target change, driveby_native switch.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.player.speed_mps = 12.0f;
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(128, 0.0);
+        int engage_logs = 0;
+        int follow_combat_logs = 0;
+        int shoot_check_logs = 0;
+        int guard_dead_logs = 0;
+        bool saw_shooting_1 = false;
+        bool saw_guard_dead_surv1 = false;
+        bool saw_guard_dead_surv0 = false;
+        diag.set_sink([&](LogLevel, const std::string& line) {
+            if (line.find("Phase5: THREAT_ENGAGE") != std::string::npos) ++engage_logs;
+            if (line.find("Phase5: FOLLOW_COMBAT") != std::string::npos) ++follow_combat_logs;
+            if (line.find("Phase5: SHOOT_CHECK") != std::string::npos) {
+                ++shoot_check_logs;
+                if (line.find("shooting=1") != std::string::npos) saw_shooting_1 = true;
+            }
+            if (line.find("Phase5: GUARD_DEAD") != std::string::npos) {
+                ++guard_dead_logs;
+                if (line.find("surviving_crew=1") != std::string::npos) saw_guard_dead_surv1 = true;
+                if (line.find("surviving_crew=0") != std::string::npos) saw_guard_dead_surv0 = true;
+            }
+        });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 2;
+        cfg.slots[0].crew_count = 2;
+        cfg.slots[1].crew_count = 1;
+        cfg.roe_posture = RoePosture::Defensive;
+        cfg.vehicle_driveby = true;
+        cfg.driveby_native = "drive_by";
+        cfg.combat_loadout = CombatLoadout::Assault;
+        cfg.chase_hostile_vehicles = false;
+        cfg.veh_auto_replace_wrecked = false;
+
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        CHECK(adapter.last_armed_by_crew[0] == kWeaponDriverPistolHash, "driver crew=0 armed with Klose K17");
+        CHECK(adapter.last_armed_by_crew[1] == loadout_weapon_key(CombatLoadout::Assault), "passenger crew=1 armed with loadout weapon");
+        CHECK(brain.unit(0).state == UnitState::Escorting && brain.unit(1).state == UnitState::Escorting,
+              "both slots enter Escorting");
+
+        // Two distinct threats: slot 0 & slot 1 must not ping-pong shared threat state.
+        EntityRef threat_a{901, 0};
+        EntityRef threat_b{902, 0};
+        adapter.exists[901] = true; adapter.dead[901] = false; adapter.cop_peds[901] = true;
+        adapter.exists[902] = true; adapter.dead[902] = false; adapter.cop_peds[902] = true;
+        adapter.mock_wanted_level = 3;
+        adapter.threats = {threat_a};
+
+        const ActiveDriveKind prior_kind = brain.unit(0).active_drive_kind;
+        const EntityRef prior_target = brain.unit(0).active_drive_target;
+        const int drive_by_before = adapter.drive_by_native_calls;
+        const int reg_before = adapter.register_target_calls;
+
+        // Enter CombatInVehicle & fire initial tasks on both slots (preserving drive tracking).
+        for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(brain.unit(0).state == UnitState::CombatInVehicle && brain.unit(1).state == UnitState::CombatInVehicle,
+              "both slots enter CombatInVehicle");
+        CHECK(brain.unit(0).active_drive_kind == prior_kind && brain.unit(0).active_drive_target == prior_target,
+              "Escorting -> CombatInVehicle preserves drive tracking");
+        CHECK(adapter.register_target_calls > reg_before, "REGISTER_TARGET called before drive-by");
+        CHECK(adapter.drive_by_native_calls == drive_by_before + 3, "slot 0 (2 crew) + slot 1 (1 crew) call TASK_DRIVE_BY");
+        CHECK(follow_combat_logs >= 2, "FOLLOW_COMBAT logged while refreshing escort during combat");
+
+        // Within 2.5s cooldown on steady target: zero additional re-tasks or THREAT_ENGAGE logs.
+        const int engage_after_first = engage_logs;
+        const int db_after_first = adapter.drive_by_native_calls;
+        for (int i = 0; i < 6; ++i) { now += 0.2; brain.tick(0.2, now); } // +1.2s (< 2.5s)
+        CHECK(engage_logs == engage_after_first, "no THREAT_ENGAGE spam inside 2.5s cooldown");
+        CHECK(adapter.drive_by_native_calls == db_after_first, "no drive-by re-task inside 2.5s cooldown");
+
+        // Target change triggers immediate re-task even inside 2.5s cooldown.
+        adapter.threats = {threat_b};
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(adapter.drive_by_native_calls > db_after_first, "target change triggers immediate re-task");
+
+        // SHOOT_CHECK detects shooting=1 transitions.
+        adapter.mock_ped_shooting[brain.unit(0).crew[0].a] = true;
+        now += 0.2; brain.tick(0.2, now);
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(shoot_check_logs >= 1 && saw_shooting_1, "SHOOT_CHECK logs shooting=1");
+
+        // Verify driveby_native = "shoot_at_ped" switch.
+        cfg.driveby_native = "shoot_at_ped";
+        adapter.threats = {threat_a};
+        const int sap_before = adapter.driveby_calls;
+        now += 0.2; brain.tick(0.2, now);
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(adapter.driveby_calls > sap_before, "shoot_at_ped INI option selects TASK_VEHICLE_SHOOT_AT_PED");
+
+        // 2. Dead-driver promotion on 2-crew slot 0.
+        const EntityRef old_drv0 = brain.unit(0).crew[0];
+        const EntityRef old_pax0 = brain.unit(0).crew[1];
+        adapter.dead[old_drv0.a] = true;
+        now += 0.2; brain.tick(0.2, now);
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(saw_guard_dead_surv1, "GUARD_DEAD logs surviving_crew=1 for 2-crew slot");
+        CHECK(brain.unit(0).crew[0] == old_pax0, "surviving passenger promoted to driver seat");
+        CHECK(adapter.entity_pos.count(old_pax0.a) >= 0 && brain.unit(0).state != UnitState::Unspawned,
+              "slot 0 stays active after driver promotion");
+
+        // 3. Dead sole driver on 1-crew slot 1 logs surviving_crew=0 and transitions Unspawned.
+        const EntityRef old_drv1 = brain.unit(1).crew[0];
+        adapter.dead[old_drv1.a] = true;
+        now += 0.2; brain.tick(0.2, now);
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(saw_guard_dead_surv0, "GUARD_DEAD logs surviving_crew=0 for 1-crew slot");
+        CHECK(brain.unit(1).state == UnitState::Unspawned, "dead 1-crew slot transitions to Unspawned");
+        CHECK(guard_dead_logs == 2, "GUARD_DEAD logged once per death event");
+    }
+
+    // 4. Independent chase timer not shadowed by last_combat_task_s / last_task_refresh_s.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+        Diagnostics diag(64, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 1;
+        cfg.roe_posture = RoePosture::Defensive;
+        cfg.chase_hostile_vehicles = true;
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 6; ++i) { now += 0.2; brain.tick(0.2, now); }
+        EntityRef threat{950, 0};
+        adapter.exists[950] = true; adapter.dead[950] = false; adapter.cop_peds[950] = true;
+        adapter.mock_wanted_level = 3;
+        adapter.threats = {threat};
+        now += 0.2; brain.tick(0.2, now); // Escorting -> CombatInVehicle
+        now += 0.2; brain.tick(0.2, now); // First chase
+        const double first_chase_t = brain.unit(0).last_chase_refresh_s;
+        now += 0.5; brain.tick(0.5, now); // Within 1.0s
+        CHECK(near(static_cast<float>(brain.unit(0).last_chase_refresh_s), static_cast<float>(first_chase_t)),
+              "chase timer waits for 1.0s interval");
+        now += 0.6; brain.tick(0.6, now); // Past 1.0s, still inside 2.5s combat cooldown
+        CHECK(brain.unit(0).last_chase_refresh_s > first_chase_t,
+              "independent chase timer fires at 1.0s without being shadowed by combat cooldown");
+    }
+
+    // 5. INI round-trip for driveby_native.
+    {
+        NamedPreset p;
+        p.id = "p5v2";
+        p.config.driveby_native = "shoot_at_ped";
+        std::vector<NamedPreset> parsed;
+        CHECK(parse_presets_ini(serialize_presets_ini({p}), parsed) && parsed.size() == 1, "driveby_native INI parses");
+        CHECK(parsed[0].config.driveby_native == "shoot_at_ped", "driveby_native shoot_at_ped round-trips");
+        CHECK(parse_presets_ini("[preset.bad]\ndriveby_native=bogus\n", parsed) && parsed[0].config.driveby_native == "drive_by",
+              "invalid driveby_native falls back to drive_by");
     }
 }
 
@@ -3240,6 +3437,7 @@ int main() {
     run_test("busted_and_fade_regroup", test_busted_and_fade_regroup);
     run_test("phase4_standstill_gap_and_traffic_mood", test_phase4_standstill_gap_and_traffic_mood);
     run_test("phase5_combat_escort", test_phase5_combat_escort);
+    run_test("phase5_v2_regressions", test_phase5_v2_regressions);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);

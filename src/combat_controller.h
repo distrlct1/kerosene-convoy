@@ -25,11 +25,11 @@ public:
 
     void clear_marked_target() noexcept {
         marked_target_ = EntityRef{};
-        last_engaged_threat_ = EntityRef{};
         last_wanted_level_ = -1;
     }
     EntityRef evaluate_threat(const Vec3& unit_pos) const;
     EntityRef evaluate_threat(
+        ConvoyUnit& u,
         const Vec3& unit_pos,
         const std::vector<ConvoyUnit>& units,
         const PlayerSnapshot& player,
@@ -58,6 +58,7 @@ public:
     void tick_combat_in_vehicle(
         ConvoyUnit& u,
         const PlayerSnapshot& player,
+        const std::vector<ConvoyUnit>& units,
         const EntityRef& active_threat,
         double now_s,
         const TransitionFn& transition);
@@ -82,7 +83,6 @@ private:
     DrivingCallRecorder& trace_;
     DrivingController& driving_;
     EntityRef marked_target_;
-    EntityRef last_engaged_threat_;
     int last_wanted_level_ = -1;
 };
 

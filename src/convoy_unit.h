@@ -50,6 +50,13 @@ struct ConvoyUnit {
     double next_respawn_at_s = 0.0;
     double last_task_refresh_s = -10.0;
     double last_auto_repair_s = -10.0;
+    // Phase 5 v2 per-unit combat & telemetry timers
+    EntityRef last_engaged_threat;
+    double last_combat_task_s = -10.0;
+    double last_chase_refresh_s = -10.0;
+    double last_follow_combat_log_s = -10.0;
+    double last_shoot_check_s = -10.0;
+    int last_shooting_state = -1;
     ActiveDriveKind active_drive_kind = ActiveDriveKind::None;
     EntityRef active_drive_target;
     uint32_t active_drive_style = 0;

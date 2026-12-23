@@ -132,6 +132,7 @@ enum class DisembarkPolicy : int {
 
 // Verified GTA VI v1.0.2.1 weapon hashes (third_party/Kerosene/src/weapons.cpp:10,77,561-567).
 constexpr uint32_t kWeaponUnarmedHash = 0x5595784Fu;
+constexpr ModelKey kWeaponDriverPistolHash = 0x5875B5DCu; // Klose K17 (1-handed drive-by pistol)
 
 // Lowercase joaat matching third_party/Kerosene/src/util.cpp:127-138.
 constexpr uint32_t joaat_hash(const char* s) noexcept {
@@ -335,6 +336,7 @@ struct ConvoyConfig {
     bool confirm_kill_on_takedown = true;
     DisembarkPolicy disembark_policy = DisembarkPolicy::StayNearVehicle;
     bool vehicle_driveby = true;
+    std::string driveby_native = "drive_by"; // INI-only: "drive_by" or "shoot_at_ped"
     bool chase_hostile_vehicles = false;
     bool weapons_holstered = false;
     CombatLoadout combat_loadout = CombatLoadout::Assault;

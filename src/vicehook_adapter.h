@@ -96,10 +96,15 @@ public:
 
     void setup_ally_relationships(const EntityRef& ped, bool friendly_fire) override;
     void set_ped_combat_stats(const EntityRef& ped, float accuracy_0_100, float range_m) override;
-    void give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered) override;
+    void give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered,
+                                int slot_index = -1, int crew_index = -1) override;
     void set_ped_holstered(const EntityRef& ped, bool holstered) override;
+    void register_target(const EntityRef& ped, const EntityRef& target) override;
     void task_combat_ped(const EntityRef& ped, const EntityRef& target) override;
     void task_driveby_target(const EntityRef& ped, const EntityRef& target) override;
+    void task_drive_by(const EntityRef& ped, const EntityRef& target, float range_m) override;
+    bool is_ped_shooting(const EntityRef& ped) override;
+    void set_vehicle_influences_wanted_level(const EntityRef& veh, bool influences) override;
 
     float get_entity_health_ratio(const EntityRef& e) override;
     void set_ped_godmode(const EntityRef& ped, bool on) override;

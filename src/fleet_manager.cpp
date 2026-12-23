@@ -552,10 +552,13 @@ void FleetManager::handle_spawn_result(
                 }
                 adapter_.set_ped_combat_stats(ped, config_.accuracy, config_.engagement_range_m);
                 adapter_.set_ped_health_mult(ped, config_.ped_health_mult);
-                ModelKey wk = config_.slots[res.slot_index].weapon_keys[res.crew_index];
+                // Driver seat (crew == 0) uses the 1-handed Klose K17 pistol for drive-by compatibility.
+                ModelKey wk = (res.crew_index == 0)
+                    ? kWeaponDriverPistolHash
+                    : config_.slots[res.slot_index].weapon_keys[res.crew_index];
                 if (wk == 0) wk = loadout_weapon_key(config_.combat_loadout);
                 if (wk != 0 && !u.crew_armed[res.crew_index]) {
-                    adapter_.give_and_select_weapon(ped, wk, config_.weapons_holstered);
+                    adapter_.give_and_select_weapon(ped, wk, config_.weapons_holstered, res.slot_index + 1, res.crew_index);
                     u.crew_armed[res.crew_index] = true;
                     char amsg[112];
                     std::snprintf(amsg, sizeof(amsg),
@@ -629,6 +632,7 @@ void FleetManager::apply_unit_hygiene(ConvoyUnit& u, bool enable) {
             }
             adapter_.set_vehicle_tyres_can_burst(u.vehicle, !config_.veh_bulletproof_tires);
             adapter_.set_vehicle_limit_speed_inactive(u.vehicle, config_.limit_when_inactive);
+            adapter_.set_vehicle_influences_wanted_level(u.vehicle, true);
         } else {
             if (u.veh_indestructible_applied) {
                 adapter_.set_vehicle_indestructible(u.vehicle, false);
@@ -685,13 +689,14 @@ void FleetManager::rearm_active_crew(std::vector<ConvoyUnit>& units) {
         for (int k = 0; k < kMaxCrewPerSlot; ++k) {
             const EntityRef p = u.crew[k];
             if (!p.valid() || !adapter_.entity_exists(p) || adapter_.entity_is_dead(p)) continue;
-            adapter_.give_and_select_weapon(p, wk, config_.weapons_holstered);
+            const ModelKey seat_wk = (k == 0) ? kWeaponDriverPistolHash : wk;
+            adapter_.give_and_select_weapon(p, seat_wk, config_.weapons_holstered, u.slot_index + 1, k);
             u.crew_armed[k] = true;
             char amsg[112];
             std::snprintf(amsg, sizeof(amsg),
                           "Phase5: ARM_QUEUED slot=%d crew=%d weapon=0x%08X holstered=%d",
                           u.slot_index + 1, k,
-                          static_cast<unsigned int>(wk), config_.weapons_holstered ? 1 : 0);
+                          static_cast<unsigned int>(seat_wk), config_.weapons_holstered ? 1 : 0);
             diag_.log(LogLevel::Info, last_now_s_, amsg);
         }
     }
