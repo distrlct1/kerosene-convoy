@@ -1,20 +1,22 @@
 # Active Context
 
-**Version:** v0.0.1 (uncommitted changes atop `095ccc4`)
-**Date:** 2026-12-22
+**Version:** v0.0.1 (branch `feat/dynamic-pack-ordering` atop `2987ec7`)
+**Date:** 2026-12-23
 
 ## Current Focus
-Fixed Bugs 1, 2, and 3 (clean Dismiss All / Remove Driver / Hold task clearing, `fleet_holding_` reset, post-dismiss diagnostic log, and Follow Distance wired to Clip A).
+Added same-level Z filter (`kMaxSameLevelDeltaZM = 2.5f`) to parked-car scan and lot clustering after live `replaced 3/3` confirmation.
 
 ## Active Files
-- `src/native_adapter.h`, `src/vicehook_adapter.{h,cpp}`: Added `clear_vehicle_tasks` (`_CLEAR_VEHICLE_TASKS`) and `set_chase_ideal_pursuit_distance` (`SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE`).
-- `src/driving_controller.{h,cpp}`: `stop_companion_chase` clears ped/vehicle tasks, reverts racing flag, and resets tracking; `update_companion_chase_distance` updates active Clip A drivers live.
-- `src/fleet_manager.cpp`, `src/convoy_brain.{h,cpp}`, `src/convoy_controller.cpp`: Called `stop_companion_chase` before delete and on Hold; reset `fleet_holding_` in `reset_all()`; added post-dismiss log line (`ViceHook.log`).
-- `src/convoy_types.h`, `src/preset_store.cpp`, `src/ui_menu.cpp`, `tests/selftest.cpp`: Removed `chase_ideal_distance_m`, set `Close=1.0f`, added `dismiss_hold_and_follow_distance` test (14/14).
+- `src/native_adapter.h`, `src/vicehook_adapter.cpp`: Extracted `is_allowed_parked_pop_type()` (`1..6`, keeps `0`, `7`, `8` rejected); kept `ParkedScan:` log active.
+- `src/native_adapter.h`, `src/vicehook_adapter.cpp`: Shared `kMaxSameLevelDeltaZM = 2.5f` and added `z=` reject counter/sample in `ParkedScan:`.
+- `src/fleet_manager.{h,cpp}`: Lot clustering checks `|spot.z - seed.z| <= 2.5f`; keeps `kMaxSkippedDeletes = 3` cap.
+- `src/convoy_brain.{h,cpp}`: Extracted `execute_grouped_regroup()`, added `trigger_regroup_now()` and `notify_user()`.
+- `src/convoy_controller.{h,cpp}`, `src/ui_menu.cpp`: Added `test_regroup_nearby()` and `Test Parked-Car Swap` action (15 static pages unchanged).
+- `tests/selftest.cpp`: Added multi-deck Z filter assertions (`dz = -6.5 m` scan reject, `dz = -3.5 m` cluster reject) in `test_wasted_grouped_respawn` (20/20 passing).
 
 ## Open Notes / Blockers
-- `BRING_VEHICLE_TO_HALT` deferred (`p1..p4` unconfirmed in ViceHook/Kerosene SDKs).
-- Clip A spacing under `0x00051B7B` remains `UNCONFIRMED` until live tested.
+- Temporary `ParkedScan:` diagnostic log remains active in `vicehook_adapter.cpp`.
+- Live in-game check pending: press `Advanced / Debug -> Test Parked-Car Swap` near parked cars.
 
 ## Next Atomic Step
-Run in-game test: verify Dismiss All / Remove Driver / Hold stop the car cleanly, check `ViceHook.log` for the `Post-dismiss slot` line, and check Follow Distance spacing.
+Verify `Test Parked-Car Swap` in-game and review Phase 3 before moving to Phase 4.

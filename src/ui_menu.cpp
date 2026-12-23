@@ -8,15 +8,7 @@ namespace convoy {
 namespace {
 
 constexpr const char* kFleetOrders[] = {"Follow Me", "Hold Position"};
-constexpr const char* kFollowDistances[] = {"Close", "Medium", "Far"};
-constexpr float kFollowDistanceValues[] = {1.0f, 12.0f, 22.0f};
 constexpr const char* kDriveStyles[] = {"Normal", "Tactical", "Fast"};
-
-int follow_distance_index(float dist_m) {
-    if (dist_m <= 6.5f) return 0;
-    if (dist_m <= 17.0f) return 1;
-    return 2;
-}
 
 DriveStylePreset drive_style_from_index(int idx) {
     switch (idx) {
@@ -62,9 +54,10 @@ void UiMenu::rebuild_fleet_page() {
     slot_ctxs_.clear();
     slot_items_.assign(static_cast<size_t>(cap), 0);
     last_slot_labels_.assign(static_cast<size_t>(cap), std::string());
+    last_slot_occupied_.assign(static_cast<size_t>(cap), -1);
 
     if (KEROSENE_API_HAS(api_, add_header)) {
-        api_->add_header(c, fleet_page_, "Fleet Slots (Select to Remove Driver)");
+        api_->add_header(c, fleet_page_, "Active Fleet (Select a Car to Remove)");
     }
 
     for (int i = 0; i < cap; ++i) {
@@ -73,7 +66,7 @@ void UiMenu::rebuild_fleet_page() {
         std::snprintf(label, sizeof(label), "Slot %d: Empty", i + 1);
         slot_items_[i] = api_->add_action(
             c, fleet_page_, label,
-            "Select to remove this driver. The car stays intact.",
+            "Empty fleet slot. Aim at or sit near a car and choose Add Target Car to Fleet.",
             [](void* u) {
                 auto* sc = static_cast<SlotUiCtx*>(u);
                 const FleetSlotView before = sc->self->controller_.fleet_slot_view(sc->slot_index);
@@ -154,6 +147,17 @@ void UiMenu::sync_fleet_labels() {
                 last_slot_labels_[i] = label;
                 api_->item_set_label(api_->context, slot_items_[i], label);
             }
+            if (KEROSENE_API_HAS(api_, item_set_description) && i < static_cast<int>(last_slot_occupied_.size())) {
+                const int occupied = (v.has_vehicle || v.driver_status != DriverStatus::None) ? 1 : 0;
+                if (last_slot_occupied_[i] != occupied) {
+                    last_slot_occupied_[i] = occupied;
+                    api_->item_set_description(
+                        api_->context, slot_items_[i],
+                        occupied
+                            ? "Click to remove this car from your active fleet (dismisses driver; keeps the car in the world)."
+                            : "Empty fleet slot. Aim at or sit near a car and choose Add Target Car to Fleet.");
+                }
+            }
         }
     }
 
@@ -164,6 +168,170 @@ void UiMenu::sync_fleet_labels() {
             api_->item_set_list(api_->context, fleet_order_item_, order_idx);
         }
     }
+
+    for (int i = 0; i < kSavedSlots; ++i) {
+        if (saved_slot_dirty_[i]) {
+            saved_slot_dirty_[i] = false;
+            rebuild_saved_slot_page(i, false);
+        }
+    }
+}
+
+void UiMenu::sync_saved_fleet_labels() {
+    if (!api_) return;
+    void* c = api_->context;
+    const bool has_label = KEROSENE_API_HAS(api_, item_set_label);
+    const bool has_desc = KEROSENE_API_HAS(api_, item_set_description);
+    const bool has_text = KEROSENE_API_HAS(api_, item_set_text);
+
+    for (int i = 0; i < kSavedSlots; ++i) {
+        const SavedFleetSlotView v = controller_.saved_fleet_slot_view(i);
+        char label[96] = {};
+        char default_name[32] = {};
+        std::snprintf(default_name, sizeof(default_name), "Fleet %d", i + 1);
+        const char* prefill = v.slot_name.empty() ? default_name : v.slot_name.c_str();
+        if (v.empty) {
+            std::snprintf(label, sizeof(label), "Slot %d: Empty", i + 1);
+        } else {
+            const std::string name = truncate_ui_label(v.slot_name.empty() ? "Fleet" : v.slot_name, 20);
+            std::snprintf(label, sizeof(label), "Slot %d: %s (%d car%s)",
+                          i + 1, name.c_str(), v.car_count, v.car_count == 1 ? "" : "s");
+        }
+        if (has_label) {
+            if (saved_slot_links_[i]) api_->item_set_label(c, saved_slot_links_[i], label);
+            if (save_as_items_[i]) api_->item_set_label(c, save_as_items_[i], label);
+        }
+        if (has_text && save_as_items_[i] && KEROSENE_API_HAS(api_, add_text_input)) {
+            api_->item_set_text(c, save_as_items_[i], prefill);
+        }
+        if (has_desc) {
+            if (saved_slot_links_[i]) api_->item_set_description(c, saved_slot_links_[i], v.preview.c_str());
+            if (save_as_items_[i]) api_->item_set_description(c, save_as_items_[i], v.preview.c_str());
+        }
+    }
+}
+
+void UiMenu::rebuild_saved_slot_page(int slot_index, bool just_deleted) {
+    if (!api_ || slot_index < 0 || slot_index >= kSavedSlots) return;
+    KeroMenu page = saved_slot_pages_[slot_index];
+    if (!page) return;
+    void* c = api_->context;
+
+    if (KEROSENE_API_HAS(api_, menu_clear)) {
+        api_->menu_clear(c, page);
+    }
+    saved_car_ctxs_[slot_index].clear();
+    saved_slot_ctxs_[slot_index] = SlotUiCtx{this, slot_index};
+    SlotUiCtx* sctx = &saved_slot_ctxs_[slot_index];
+    const SavedFleetSlotView v = controller_.saved_fleet_slot_view(slot_index);
+    const char* deleted_hint = "Slot deleted. Press Back to return to Saved Fleets.";
+
+    api_->add_action(c, page, "Spawn (Replace Current)",
+        just_deleted ? deleted_hint : "Replaces active fleet with this slot. Adopted street cars stay in the world.",
+        [](void* u) {
+            auto* sc = static_cast<SlotUiCtx*>(u);
+            const std::string msg = sc->self->controller_.spawn_saved_fleet_replace(sc->slot_index);
+            if (!msg.empty() && sc->self->api_ && sc->self->api_->notify) {
+                sc->self->api_->notify(sc->self->api_->context, msg.c_str());
+            }
+            sc->self->sync_fleet_labels();
+        }, sctx);
+
+    api_->add_action(c, page, "Add to Current Fleet",
+        just_deleted ? deleted_hint : "Spawns this saved slot alongside your current active fleet.",
+        [](void* u) {
+            auto* sc = static_cast<SlotUiCtx*>(u);
+            const std::string msg = sc->self->controller_.spawn_saved_fleet_merge(sc->slot_index);
+            if (!msg.empty() && sc->self->api_ && sc->self->api_->notify) {
+                sc->self->api_->notify(sc->self->api_->context, msg.c_str());
+            }
+            sc->self->sync_fleet_labels();
+        }, sctx);
+
+    api_->add_action(c, page, "Overwrite with Current Fleet",
+        "Saves your current active cars and mods into this slot.",
+        [](void* u) {
+            auto* sc = static_cast<SlotUiCtx*>(u);
+            const std::string msg = sc->self->controller_.save_current_fleet_to_slot(sc->slot_index);
+            if (sc->self->api_ && sc->self->api_->notify) {
+                sc->self->api_->notify(sc->self->api_->context, msg.c_str());
+            }
+            sc->self->sync_saved_fleet_labels();
+            sc->self->rebuild_saved_slot_page(sc->slot_index, false);
+        }, sctx);
+
+    if (KEROSENE_API_HAS(api_, add_text_input)) {
+        api_->add_text_input(c, page, "Rename Fleet",
+            "Give this saved fleet slot a custom name.",
+            "Fleet name:",
+            v.slot_name.c_str(),
+            [](void* u, const char* text) {
+                auto* sc = static_cast<SlotUiCtx*>(u);
+                if (sc->self->controller_.rename_saved_fleet(sc->slot_index, text ? text : "")) {
+                    sc->self->sync_saved_fleet_labels();
+                }
+            }, sctx);
+    }
+
+    api_->add_action(c, page, "Delete Fleet",
+        "Deletes all saved cars in this slot.",
+        [](void* u) {
+            auto* sc = static_cast<SlotUiCtx*>(u);
+            const std::string msg = sc->self->controller_.delete_saved_fleet(sc->slot_index);
+            if (sc->self->api_ && sc->self->api_->notify) {
+                sc->self->api_->notify(sc->self->api_->context, msg.c_str());
+            }
+            sc->self->sync_saved_fleet_labels();
+            sc->self->rebuild_saved_slot_page(sc->slot_index, true);
+        }, sctx);
+
+    if (KEROSENE_API_HAS(api_, add_header)) {
+        api_->add_header(c, page, "Cars (Select to Rename)");
+    }
+
+    if (v.empty) {
+        api_->add_info(c, page, "(Empty Slot)",
+            just_deleted ? deleted_hint : "Save your active fleet into this slot first.",
+            [](void*, char* out, uint32_t cap) {
+                if (out && cap > 0) std::snprintf(out, cap, "Empty");
+            }, nullptr);
+        return;
+    }
+
+    for (int i = 0; i < v.car_count; ++i) {
+        char label[96] = {};
+        std::snprintf(label, sizeof(label), "%d. %s", i + 1, v.car_display_labels[static_cast<size_t>(i)].c_str());
+        if (KEROSENE_API_HAS(api_, add_text_input)) {
+            saved_car_ctxs_[slot_index].push_back(SavedCarUiCtx{this, slot_index, i, 0});
+            SavedCarUiCtx* cctx = &saved_car_ctxs_[slot_index].back();
+            cctx->item = api_->add_text_input(
+                c, page, label,
+                "Select to set a custom nickname for this car.",
+                "Car nickname:",
+                v.car_custom_names[static_cast<size_t>(i)].c_str(),
+                [](void* u, const char* text) {
+                    auto* cc = static_cast<SavedCarUiCtx*>(u);
+                    if (cc->self->controller_.rename_saved_car(cc->slot_index, cc->car_index, text ? text : "")) {
+                        const SavedFleetSlotView updated = cc->self->controller_.saved_fleet_slot_view(cc->slot_index);
+                        if (cc->car_index >= 0 && cc->car_index < updated.car_count) {
+                            char new_label[96] = {};
+                            std::snprintf(new_label, sizeof(new_label), "%d. %s",
+                                          cc->car_index + 1,
+                                          updated.car_display_labels[static_cast<size_t>(cc->car_index)].c_str());
+                            if (cc->item && KEROSENE_API_HAS(cc->self->api_, item_set_label)) {
+                                cc->self->api_->item_set_label(cc->self->api_->context, cc->item, new_label);
+                            }
+                            if (cc->item && KEROSENE_API_HAS(cc->self->api_, item_set_text)) {
+                                cc->self->api_->item_set_text(
+                                    cc->self->api_->context, cc->item,
+                                    updated.car_custom_names[static_cast<size_t>(cc->car_index)].c_str());
+                            }
+                        }
+                        cc->self->sync_saved_fleet_labels();
+                    }
+                }, cctx);
+        }
+    }
 }
 
 void UiMenu::build(const KeroseneApiV1* api) {
@@ -171,11 +339,21 @@ void UiMenu::build(const KeroseneApiV1* api) {
     fleet_page_ = 0;
     fleet_link_ = 0;
     fleet_order_item_ = 0;
+    saved_fleets_page_ = 0;
+    save_as_page_ = 0;
+    for (int i = 0; i < kSavedSlots; ++i) {
+        saved_slot_pages_[i] = 0;
+        saved_slot_links_[i] = 0;
+        save_as_items_[i] = 0;
+        saved_slot_dirty_[i] = false;
+        saved_car_ctxs_[i].clear();
+    }
     last_fleet_link_label_.clear();
     last_fleet_order_idx_ = -1;
     slot_ctxs_.clear();
     slot_items_.clear();
     last_slot_labels_.clear();
+    last_slot_occupied_.clear();
     if (!api) return;
     void* c = api->context;
     const ConvoyConfig& cfg = controller_.config();
@@ -187,9 +365,17 @@ void UiMenu::build(const KeroseneApiV1* api) {
         }
     };
 
+    // Total static menus: 15 (< KEROSENE_MAX_MENUS = 32).
     const KeroMenu root = api->menu_create(c, localize("convoy.title"));
     fleet_page_         = api->menu_create(c, "Manage Fleet");
     const KeroMenu adv  = api->menu_create(c, localize("convoy.debug"));
+    saved_fleets_page_  = api->menu_create(c, "Saved Fleets");
+    save_as_page_       = api->menu_create(c, "Save Current Fleet As...");
+    for (int i = 0; i < kSavedSlots; ++i) {
+        char title[32] = {};
+        std::snprintf(title, sizeof(title), "Saved Slot %d", i + 1);
+        saved_slot_pages_[i] = api->menu_create(c, title);
+    }
 
     // ---- Level 1: Main Menu ----
     if (has_headers) api->add_header(c, root, "Target");
@@ -225,17 +411,11 @@ void UiMenu::build(const KeroseneApiV1* api) {
             self->controller_.set_fleet_hold(v == 1);
         }, this);
 
-    keep(api->add_list(c, root, "Follow Distance",
-        "How closely escort cars follow you.",
-        kFollowDistances, 3, follow_distance_index(cfg.min_distance_m),
-        [](void* u, int32_t v) {
-            if (v >= 0 && v < 3) {
-                static_cast<UiMenu*>(u)->controller_.set_min_distance_m(kFollowDistanceValues[v]);
-            }
-        }, this));
-
     fleet_link_ = api->add_link(c, root, "Manage Fleet",
         "View slots, remove drivers, or add 5 more slots.", fleet_page_);
+
+    api->add_link(c, root, "Saved Fleets",
+        "Save, load, rename, or merge up to 10 fleets with 1:1 car mods.", saved_fleets_page_);
 
     api->add_action(c, root, "Dismiss All Drivers",
         "Removes all convoy drivers. Your cars stay intact.",
@@ -250,6 +430,65 @@ void UiMenu::build(const KeroseneApiV1* api) {
 
     // ---- Level 2: Manage Fleet ----
     rebuild_fleet_page();
+
+    // ---- Level 2: Saved Fleets ----
+    api->add_action(c, saved_fleets_page_, "Save Current Fleet",
+        "Quick-saves active cars and mods to your last used slot (or first empty slot).",
+        [](void* u) {
+            auto* self = static_cast<UiMenu*>(u);
+            const std::string msg = self->controller_.save_current_fleet();
+            if (self->api_ && self->api_->notify) {
+                self->api_->notify(self->api_->context, msg.c_str());
+            }
+            const int last = self->controller_.last_used_saved_fleet_slot();
+            self->sync_saved_fleet_labels();
+            if (last >= 0 && last < kSavedSlots) {
+                self->rebuild_saved_slot_page(last);
+            }
+        }, this);
+
+    api->add_link(c, saved_fleets_page_, "Save Current Fleet As...",
+        "Pick which slot (1-10) to save or overwrite.", save_as_page_);
+
+    if (has_headers) api->add_header(c, saved_fleets_page_, "Saved Slots");
+    for (int i = 0; i < kSavedSlots; ++i) {
+        saved_slot_ctxs_[i] = SlotUiCtx{this, i};
+        char label[32] = {};
+        std::snprintf(label, sizeof(label), "Slot %d: Empty", i + 1);
+        char default_name[32] = {};
+        std::snprintf(default_name, sizeof(default_name), "Fleet %d", i + 1);
+        saved_slot_links_[i] = api->add_link(c, saved_fleets_page_, label, "Empty slot", saved_slot_pages_[i]);
+        if (KEROSENE_API_HAS(api, add_text_input)) {
+            save_as_items_[i] = api->add_text_input(
+                c, save_as_page_, label, "Empty slot",
+                "Fleet name (leave blank to keep default):",
+                default_name,
+                [](void* u, const char* text) {
+                    auto* sc = static_cast<SlotUiCtx*>(u);
+                    const std::string msg = sc->self->controller_.save_current_fleet_to_slot(
+                        sc->slot_index, text ? text : "");
+                    if (sc->self->api_ && sc->self->api_->notify) {
+                        sc->self->api_->notify(sc->self->api_->context, msg.c_str());
+                    }
+                    sc->self->sync_saved_fleet_labels();
+                    sc->self->saved_slot_dirty_[sc->slot_index] = true; // Rebuild outside KeroStringFn callback.
+                }, &saved_slot_ctxs_[i]);
+        } else {
+            save_as_items_[i] = api->add_action(
+                c, save_as_page_, label, "Empty slot",
+                [](void* u) {
+                    auto* sc = static_cast<SlotUiCtx*>(u);
+                    const std::string msg = sc->self->controller_.save_current_fleet_to_slot(sc->slot_index);
+                    if (sc->self->api_ && sc->self->api_->notify) {
+                        sc->self->api_->notify(sc->self->api_->context, msg.c_str());
+                    }
+                    sc->self->sync_saved_fleet_labels();
+                    sc->self->rebuild_saved_slot_page(sc->slot_index, false);
+                }, &saved_slot_ctxs_[i]);
+        }
+        rebuild_saved_slot_page(i, false);
+    }
+    sync_saved_fleet_labels();
 
     // ---- Level 2: Advanced / Debug ----
     keep(api->add_list(c, adv, "Driving Style",
@@ -276,11 +515,25 @@ void UiMenu::build(const KeroseneApiV1* api) {
             static_cast<UiMenu*>(u)->controller_.set_warp_enabled(v != 0);
         }, this));
 
-    keep(api->add_toggle(c, adv, "Protect Escort Cars",
-        "Prevents tire bursts and repairs minor escort damage.",
-        controller_.protect_escort_cars() ? 1 : 0,
+    keep(api->add_toggle(c, adv, "Bulletproof Tires",
+        "Prevents escort tires from bursting.",
+        cfg.veh_bulletproof_tires ? 1 : 0,
         [](void* u, int32_t v) {
-            static_cast<UiMenu*>(u)->controller_.set_protect_escort_cars(v != 0);
+            static_cast<UiMenu*>(u)->controller_.set_veh_bulletproof_tires(v != 0);
+        }, this));
+
+    keep(api->add_toggle(c, adv, "Auto-Repair",
+        "Repairs escort cars when damaged (checks every 1.5 s).",
+        cfg.veh_auto_repair ? 1 : 0,
+        [](void* u, int32_t v) {
+            static_cast<UiMenu*>(u)->controller_.set_veh_auto_repair(v != 0);
+        }, this));
+
+    keep(api->add_toggle(c, adv, "Indestructible",
+        "Fixes existing dents and makes escort cars invincible.",
+        cfg.veh_indestructible ? 1 : 0,
+        [](void* u, int32_t v) {
+            static_cast<UiMenu*>(u)->controller_.set_veh_indestructible(v != 0);
         }, this));
 
     keep(api->add_toggle(c, adv, "Show Target & Fleet HUD",
@@ -304,6 +557,12 @@ void UiMenu::build(const KeroseneApiV1* api) {
                 self->api_->notify(self->api_->context, "Spawning debug convoy...");
             }
             self->sync_fleet_labels();
+        }, this);
+
+    api->add_action(c, adv, "Test Parked-Car Swap",
+        "Runs the Wasted/Busted regroup right here to test replacing nearby parked cars.",
+        [](void* u) {
+            static_cast<UiMenu*>(u)->controller_.test_regroup_nearby();
         }, this);
 
     keep(api->add_toggle(c, adv, "Driving Trace Log",

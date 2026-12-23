@@ -11,8 +11,10 @@
 #include "file_io.h"
 #include "native_adapter.h"
 #include "preset_store.h"
+#include "saved_fleet_store.h"
 #include "spawn_manager.h"
 #include "ui_strings.h"
+#include "vehicle_catalog.h"
 
 #include <cmath>
 #include <cstdio>
@@ -81,8 +83,15 @@ public:
         int ticks_left = 1;
         convoy::EntityRef ent;
         bool fail = false;
+        bool limit_reached = false;
     };
     std::map<uint64_t, Pending> pending;
+    int veh_spawn_limit_after = -1; // >=0 triggers LimitReached after N vehicle spawns
+    int veh_spawns_started = 0;
+    std::map<uint64_t, std::vector<uint32_t>> vehicle_parts_by_id;
+    std::vector<uint32_t> added_parts_log;
+    std::vector<uint32_t> removed_parts_log;
+    bool mock_parts_truncated = false;
 
     int deleted_count = 0;
     int escort_calls = 0;
@@ -100,6 +109,20 @@ public:
     int follow_ped_calls = 0;
     int reverse_nudges = 0;
     int warp_calls = 0;
+    int set_velocity_zero_calls = 0;
+    int set_vehicle_on_ground_calls = 0;
+    bool override_safe_ground = false;
+    convoy::Vec3 mock_safe_ground_pos{};
+    float mock_safe_ground_heading_rad = 0.0f;
+    bool override_ground_z = false;
+    float mock_ground_z = 0.0f;
+    std::map<uint64_t, float> entity_heading;
+    std::vector<convoy::ParkedSpotCandidate> mock_parked_spots;
+    std::map<uint64_t, bool> fail_delete_ambient_ids;
+    std::vector<uint64_t> deleted_ambient_ids;
+    int delete_ambient_attempts = 0;
+    bool keep_exists_after_ambient_delete = false;
+    bool mock_fading = false;
     int combat_calls = 0;
     int driveby_calls = 0;
     int revert_calls = 0;
@@ -119,6 +142,7 @@ public:
     std::vector<std::string> call_log;
 
     convoy::PlayerSnapshot query_player() override { return player; }
+    bool is_screen_faded_or_switching() const override { return mock_fading; }
     bool entity_exists(const convoy::EntityRef& e) override { return e.valid() && exists[e.a]; }
     bool entity_is_dead(const convoy::EntityRef& e) override { return !e.valid() || dead[e.a]; }
     convoy::Vec3 get_entity_coords(const convoy::EntityRef& e) override { return entity_pos[e.a]; }
@@ -133,6 +157,26 @@ public:
         return (it == driveable.end()) ? true : it->second;
     }
     bool is_vehicle_locked(const convoy::EntityRef& veh) override { return locked[veh.a]; }
+    bool get_vehicle_parts(const convoy::EntityRef& veh, std::vector<uint32_t>& out_parts, bool& out_truncated) override {
+        out_truncated = mock_parts_truncated;
+        auto it = vehicle_parts_by_id.find(veh.a);
+        out_parts = (it == vehicle_parts_by_id.end()) ? std::vector<uint32_t>{} : it->second;
+        return true;
+    }
+    bool add_vehicle_part(const convoy::EntityRef& veh, uint32_t part_id) override {
+        added_parts_log.push_back(part_id);
+        auto& list = vehicle_parts_by_id[veh.a];
+        if (std::find(list.begin(), list.end(), part_id) == list.end()) {
+            list.push_back(part_id);
+        }
+        return true;
+    }
+    bool remove_vehicle_part(const convoy::EntityRef& veh, uint32_t part_id) override {
+        removed_parts_log.push_back(part_id);
+        auto& list = vehicle_parts_by_id[veh.a];
+        list.erase(std::remove(list.begin(), list.end(), part_id), list.end());
+        return true;
+    }
     std::string get_vehicle_display_name(const convoy::EntityRef& veh, convoy::ModelKey key) override {
         auto it = veh_names.find(veh.a);
         if (it != veh_names.end()) return it->second;
@@ -140,7 +184,24 @@ public:
         std::snprintf(buf, sizeof(buf), "Veh 0x%08X", static_cast<unsigned int>(key & 0xFFFFFFFFull));
         return std::string(buf);
     }
-    bool find_safe_ground_near(const convoy::Vec3& p, float, convoy::Vec3& out, float& h) override { out = p; h = 0.0f; return true; }
+    bool find_safe_ground_near(const convoy::Vec3& p, float, convoy::Vec3& out, float& h) override {
+        if (override_safe_ground) {
+            out = mock_safe_ground_pos;
+            h = mock_safe_ground_heading_rad;
+            return true;
+        }
+        out = p;
+        h = 0.0f;
+        return true;
+    }
+    bool get_ground_z_at(const convoy::Vec3& p, float& out_z) override {
+        if (override_ground_z) {
+            out_z = mock_ground_z;
+            return true;
+        }
+        out_z = p.z;
+        return true;
+    }
     bool get_aimed_entity(convoy::EntityRef& out) override { if (!aimed.valid()) return false; out = aimed; return true; }
     bool find_closest_vehicle(float max_dist_m, const std::vector<convoy::EntityRef>& exclude, convoy::EntityRef& out) override {
         float best_d = max_dist_m;
@@ -162,6 +223,30 @@ public:
         out = best;
         return true;
     }
+    std::vector<convoy::ParkedSpotCandidate> find_parked_ambient_vehicles(
+        const convoy::Vec3& center, float min_dist_m, float max_dist_m, const std::vector<convoy::EntityRef>& exclude) override {
+        std::vector<convoy::ParkedSpotCandidate> out;
+        for (const auto& s : mock_parked_spots) {
+            if (!s.vehicle.valid()) continue;
+            if (std::find(exclude.begin(), exclude.end(), s.vehicle) != exclude.end()) continue;
+            const float d = convoy::distance_2d(s.position, center);
+            if (d >= min_dist_m && d <= max_dist_m &&
+                std::fabs(s.position.z - center.z) <= convoy::kMaxSameLevelDeltaZM) {
+                out.push_back(s);
+            }
+        }
+        return out;
+    }
+    bool delete_ambient_vehicle(const convoy::EntityRef& vehicle) override {
+        if (!vehicle.valid()) return false;
+        ++delete_ambient_attempts;
+        if (fail_delete_ambient_ids[vehicle.a]) return false;
+        deleted_ambient_ids.push_back(vehicle.a);
+        if (!keep_exists_after_ambient_delete) {
+            exists[vehicle.a] = false;
+        }
+        return true;
+    }
     bool is_story_lead(const convoy::EntityRef& ped) override { return ped == story_lead || ped == player.ped; }
     bool is_protected_npc(const convoy::EntityRef&) override { return false; }
     std::vector<convoy::EntityRef> find_hostile_threats(const convoy::Vec3&, float) override { return threats; }
@@ -169,7 +254,9 @@ public:
     uint64_t spawn_vehicle_begin(convoy::ModelKey, const convoy::Vec3& pos, float) override {
         const uint64_t h = next_spawn_h++;
         convoy::EntityRef e{next_ent++, 0xABCD};
-        pending[h] = Pending{2, e, fail_next_spawns};
+        const bool hit_limit = (veh_spawn_limit_after >= 0 && veh_spawns_started >= veh_spawn_limit_after);
+        ++veh_spawns_started;
+        pending[h] = Pending{2, e, fail_next_spawns, hit_limit};
         entity_pos[e.a] = pos;
         return h;
     }
@@ -177,13 +264,17 @@ public:
         ++spawn_ped_calls;
         const uint64_t h = next_spawn_h++;
         convoy::EntityRef e{next_ent++, 0xBEEF};
-        pending[h] = Pending{2, e, fail_next_spawns};
+        pending[h] = Pending{2, e, fail_next_spawns, false};
         entity_pos[e.a] = pos;
         return h;
     }
     convoy::SpawnPollStatus spawn_poll(uint64_t handle, convoy::EntityRef& out) override {
         auto it = pending.find(handle);
         if (it == pending.end()) return convoy::SpawnPollStatus::Failed;
+        if (it->second.limit_reached) {
+            pending.erase(it);
+            return convoy::SpawnPollStatus::LimitReached;
+        }
         if (it->second.fail) {
             pending.erase(it);
             return convoy::SpawnPollStatus::Failed;
@@ -203,12 +294,13 @@ public:
     }
     convoy::ModelKey resolve_model_key(const char*) override { return 0x6B13B6B43F959856ull; }
 
-    void set_entity_coords_heading(const convoy::EntityRef& e, const convoy::Vec3& pos, float) override {
+    void set_entity_coords_heading(const convoy::EntityRef& e, const convoy::Vec3& pos, float heading) override {
         ++warp_calls;
         entity_pos[e.a] = pos;
+        entity_heading[e.a] = heading;
     }
-    void set_entity_velocity_zero(const convoy::EntityRef&) override {}
-    void set_vehicle_on_ground(const convoy::EntityRef&) override {}
+    void set_entity_velocity_zero(const convoy::EntityRef&) override { ++set_velocity_zero_calls; }
+    void set_vehicle_on_ground(const convoy::EntityRef&) override { ++set_vehicle_on_ground_calls; }
     void task_enter_vehicle(const convoy::EntityRef& ped, const convoy::EntityRef& veh, int, float) override {
         entity_veh[ped.a] = veh;
     }
@@ -1351,6 +1443,1364 @@ void test_dismiss_hold_and_follow_distance() {
     CHECK(da2_race_off >= 0 && da2_del >= 0 && da2_race_off < da2_del, "dismiss_all reverts racing before delete");
 }
 
+void test_dynamic_pack_ordering() {
+    using namespace convoy;
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.heading_rad = 0.0f; // North (+Y)
+    adapter.player.speed_mps = 15.0f;
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 2;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.warp_enabled = false;
+    cfg.slots[0].crew_count = 1;
+    cfg.slots[1].crew_count = 1;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    double now = 0.0;
+
+    // Adopt veh0 at y=60 (slot 0) and veh1 at y=80 (slot 1).
+    EntityRef veh0{8001, 0x1};
+    EntityRef veh1{8002, 0x1};
+    adapter.exists[8001] = true;
+    adapter.dead[8001] = false;
+    adapter.locked[8001] = false;
+    adapter.entity_pos[8001] = {0.0f, 60.0f, 0.0f};
+    adapter.nearby_vehicles = {veh0};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "adopt veh0 into slot 0");
+
+    adapter.exists[8002] = true;
+    adapter.dead[8002] = false;
+    adapter.locked[8002] = false;
+    adapter.entity_pos[8002] = {0.0f, 80.0f, 0.0f};
+    adapter.nearby_vehicles = {veh1};
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 1, "adopt veh1 into slot 1");
+
+    for (int i = 0; i < 30; ++i) {
+        now += 0.2;
+        brain.tick(0.2, now);
+    }
+    CHECK(brain.unit(0).state == UnitState::Escorting && brain.unit(1).state == UnitState::Escorting, "both units Escorting");
+    const EntityRef drv0 = brain.unit(0).crew[0];
+    const EntityRef drv1 = brain.unit(1).crew[0];
+
+    // 1. Initial rank order: slot 1 (y=80) ahead of slot 0 (y=60).
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 1 && brain.pack_order()[1] == 0,
+          "initial pack_order ranks closer-ahead slot 1 first");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv1.a] == adapter.player.ped, "slot 1 chases player ped");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == drv1, "slot 0 chases slot 1 driver ped");
+
+    // 2. Hysteresis — lead margin (< 6.0 m): veh0 at y=85 vs veh1 at y=80 blocks swap.
+    const int chase_before_margin = adapter.companion_follow_calls;
+    adapter.entity_pos[veh0.a] = {0.0f, 85.0f, 0.0f};
+    now += 2.0;
+    for (int i = 0; i < 2; ++i) { now += 0.1; brain.tick(0.1, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 1 && brain.pack_order()[1] == 0,
+          "lead margin under 6.0 m blocks pack swap");
+    CHECK(adapter.companion_follow_calls == chase_before_margin, "margin block avoids re-dispatch");
+
+    // 3. Low-speed freeze (< 5.0 m/s): veh0 at y=90 (10 m ahead) blocked while player speed is 4.0 m/s.
+    adapter.player.speed_mps = 4.0f;
+    adapter.entity_pos[veh0.a] = {0.0f, 90.0f, 0.0f};
+    now += 2.0;
+    for (int i = 0; i < 2; ++i) { now += 0.1; brain.tick(0.1, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 1 && brain.pack_order()[1] == 0,
+          "player speed under 5.0 m/s freezes pack order");
+    CHECK(adapter.companion_follow_calls == chase_before_margin, "low-speed freeze avoids re-dispatch");
+
+    // 4. Pass-and-swap order (> 6.0 m lead, >= 1.5 s cooldown, >= 5.0 m/s).
+    adapter.player.speed_mps = 15.0f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 0 && brain.pack_order()[1] == 1,
+          "pass-and-swap promotes slot 0 ahead of slot 1");
+    CHECK(adapter.companion_follow_calls > chase_before_margin, "swap re-dispatches TASK_VEHICLE_CHASE");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == adapter.player.ped, "slot 0 now chases player ped");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv1.a] == drv0, "slot 1 now chases slot 0 driver ped");
+
+    // 5. Hysteresis — cooldown (< 1.5 s) blocks immediate reverse swap, then allows swap after 1.5 s.
+    adapter.entity_pos[veh1.a] = {0.0f, 98.0f, 0.0f};
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 0 && brain.pack_order()[1] == 1,
+          "cooldown under 1.5 s blocks immediate swap");
+    now += 1.6;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.pack_order().size() == 2 && brain.pack_order()[0] == 1 && brain.pack_order()[1] == 0,
+          "swap succeeds after 1.5 s cooldown elapses");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv1.a] == adapter.player.ped, "slot 1 chases player ped again");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == drv1, "slot 0 chases slot 1 driver ped again");
+
+    // 6. Clean dropout fallback: removing pack_order_[0] (slot 1) immediately relinks slot 0 to player.ped.
+    CHECK(brain.remove_driver(1, now), "remove front escort slot 1 succeeds");
+    CHECK(brain.pack_order().size() == 1 && brain.pack_order()[0] == 0, "dropout prunes slot 1 immediately");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0.a] == adapter.player.ped,
+          "slot 0 immediately relinks to player ped without cooldown");
+
+    // 7. Reset hygiene clears pack_order_ and last_pack_swap_s_.
+    brain.reset_all(now);
+    CHECK(brain.pack_order().empty(), "reset_all clears pack_order_");
+    CHECK(brain.last_pack_swap_s() < 0.0, "reset_all resets last_pack_swap_s_");
+}
+
+void test_wasted_indestructible_and_racing_hysteresis() {
+    using namespace convoy;
+    auto count_call = [](const std::vector<std::string>& log, const char* name) -> int {
+        int n = 0;
+        for (const auto& s : log) {
+            if (s == name) ++n;
+        }
+        return n;
+    };
+
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.heading_rad = 0.0f;
+    adapter.player.speed_mps = 15.0f;
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 2;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.warp_enabled = false;
+    cfg.veh_indestructible = false;
+    cfg.slots[0].crew_count = 1;
+    cfg.slots[1].crew_count = 1;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    ConvoyController controller(brain, cfg);
+    double now = 0.0;
+
+    // Adopt veh0 into slot 0 and tick into Clip A Escorting.
+    EntityRef veh0{9001, 0x1};
+    adapter.exists[9001] = true;
+    adapter.dead[9001] = false;
+    adapter.locked[9001] = false;
+    adapter.entity_pos[9001] = {0.0f, 80.0f, 0.0f};
+    adapter.nearby_vehicles = {veh0};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "adopt veh0 into slot 0");
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).state == UnitState::Escorting, "slot 0 reaches Escorting");
+    CHECK(adapter.vehicle_racing[veh0.a], "slot 0 has racing enabled at 15 m/s");
+    const uint64_t drv0 = brain.unit(0).crew[0].a;
+
+    // Queue a pending ped spawn in slot 1 to verify spawner_.tick() pauses while dead.
+    EntityRef veh1{9002, 0x1};
+    adapter.exists[9002] = true;
+    adapter.dead[9002] = false;
+    adapter.locked[9002] = false;
+    adapter.entity_pos[9002] = {0.0f, 60.0f, 0.0f};
+    adapter.nearby_vehicles = {veh1};
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 1, "adopt veh1 into slot 1");
+    CHECK(brain.unit(1).state == UnitState::Spawning, "slot 1 pending spawn");
+
+    // A. Wasted safety stop: skips spawner_.tick(), stops Clip A, clears pack_order_.
+    adapter.call_log.clear();
+    adapter.player.alive = false;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(1).state == UnitState::Spawning, "spawner_.tick() skipped while player dead");
+    CHECK(count_call(adapter.call_log, "clear_ped_tasks") >= 1, "Wasted calls clear_ped_tasks");
+    CHECK(count_call(adapter.call_log, "clear_vehicle_tasks") >= 1, "Wasted calls clear_vehicle_tasks");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_false") >= 1, "Wasted reverts racing flag");
+    CHECK(!adapter.vehicle_racing[veh0.a], "veh0 racing is false while dead");
+    CHECK(brain.pack_order().empty(), "Wasted clears pack_order_");
+
+    // Respawn with new player.ped handle {99, 0}: re-acquires without per-tick restart.
+    const EntityRef respawn_ped{99, 0};
+    adapter.player.alive = true;
+    adapter.player.ped = respawn_ped;
+    adapter.player.in_vehicle = true;
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0] == respawn_ped, "respawn re-acquires new player.ped handle");
+    CHECK(!brain.pack_order().empty(), "pack_order_ rebuilt after respawn");
+    CHECK(brain.unit(1).state == UnitState::Escorting, "slot 1 resumes spawning and reaches Escorting after respawn");
+    const int chase_after_respawn = adapter.companion_follow_calls;
+    for (int i = 0; i < 5; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.companion_follow_calls == chase_after_respawn, "no repeated Clip A dispatch after respawn");
+
+    // B. Indestructible Cars toggle applies immediately and reverts on toggle-off and remove_driver().
+    controller.set_veh_indestructible(true);
+    CHECK(adapter.indestructible[veh0.a], "Indestructible Cars toggle on applies immediately");
+    controller.set_veh_indestructible(false);
+    CHECK(!adapter.indestructible[veh0.a], "Indestructible Cars toggle off reverts immediately");
+    controller.set_veh_indestructible(true);
+    CHECK(adapter.indestructible[veh0.a], "Indestructible Cars re-enabled");
+    CHECK(brain.remove_driver(0, now), "remove_driver slot 0 succeeds");
+    CHECK(!adapter.indestructible[veh0.a] && adapter.exists[veh0.a], "remove_driver reverts indestructible and keeps car");
+
+    // C. Low-speed racing hysteresis on slot 1 (already Escorting at 15 m/s).
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(1).state == UnitState::Escorting, "slot 1 reaches Escorting");
+    CHECK(adapter.vehicle_racing[veh1.a], "slot 1 racing starts true at 15 m/s");
+    const int chase_before_hyst = adapter.companion_follow_calls;
+
+    adapter.call_log.clear();
+    adapter.player.speed_mps = 3.5f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(!adapter.vehicle_racing[veh1.a], "racing turns off below 4.0 m/s");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_false") == 1, "racing off called once (no spam)");
+    CHECK(adapter.companion_follow_calls == chase_before_hyst, "racing off does not restart TASK_VEHICLE_CHASE");
+
+    adapter.call_log.clear();
+    adapter.player.speed_mps = 5.5f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(!adapter.vehicle_racing[veh1.a], "racing stays off in 4.0..6.99 m/s band");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 0 &&
+          count_call(adapter.call_log, "set_vehicle_is_racing_false") == 0, "no racing calls in hysteresis band");
+    CHECK(adapter.companion_follow_calls == chase_before_hyst, "band keeps TASK_VEHICLE_CHASE unchanged");
+
+    adapter.call_log.clear();
+    adapter.player.speed_mps = 7.0f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.vehicle_racing[veh1.a], "racing turns back on at >= 7.0 m/s");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 1, "racing on called once (no spam)");
+    CHECK(adapter.companion_follow_calls == chase_before_hyst, "racing on does not restart TASK_VEHICLE_CHASE");
+
+    adapter.call_log.clear();
+    adapter.player.speed_mps = 5.5f;
+    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.vehicle_racing[veh1.a], "racing stays on in 4.0..6.99 m/s band");
+    CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 0 &&
+          count_call(adapter.call_log, "set_vehicle_is_racing_false") == 0, "no racing spam returning to band");
+}
+
+void test_protection_toggles_and_vehicle_catalog() {
+    using namespace convoy;
+
+    // A. Default & independent protection toggles.
+    ConvoyConfig cfg;
+    CHECK(cfg.veh_bulletproof_tires, "Bulletproof Tires defaults ON");
+    CHECK(!cfg.veh_auto_repair, "Auto-Repair defaults OFF");
+    CHECK(!cfg.veh_indestructible, "Indestructible defaults OFF");
+    CHECK(cfg.ped_no_knockoff, "ped_no_knockoff defaults ON");
+
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.speed_mps = 15.0f;
+
+    Diagnostics diag(16, 0.0);
+    cfg.escort_vehicle_count = 1;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.warp_enabled = false;
+    cfg.slots[0].crew_count = 1;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    ConvoyController controller(brain, cfg);
+    double now = 0.0;
+
+    EntityRef veh0{9101, 0x1};
+    adapter.exists[9101] = true;
+    adapter.dead[9101] = false;
+    adapter.locked[9101] = false;
+    adapter.entity_pos[9101] = {0.0f, 80.0f, 0.0f};
+    adapter.nearby_vehicles = {veh0};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "adopt veh0");
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).state == UnitState::Escorting, "veh0 Escorting");
+
+    // Auto-Repair throttled to at most once every 1.5 s.
+    adapter.auto_repair_calls = 0;
+    controller.set_veh_auto_repair(true);
+    for (int i = 0; i < 5; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.auto_repair_calls == 1, "Auto-Repair throttled to once within 1.0 s");
+    now += 1.6;
+    brain.tick(0.2, now);
+    CHECK(adapter.auto_repair_calls == 2, "Auto-Repair fires again after 1.5 s");
+
+    // Indestructible applies once (no repeated call on unrelated sync) and reverts on remove_driver().
+    const int mod_before_ind = adapter.veh_mod_calls;
+    controller.set_veh_indestructible(true);
+    CHECK(adapter.indestructible[veh0.a], "Indestructible applied");
+    const int mod_after_ind = adapter.veh_mod_calls;
+    CHECK(mod_after_ind > mod_before_ind, "Indestructible invokes hygiene once on enable");
+    brain.sync_live_config();
+    CHECK(adapter.veh_mod_calls == mod_after_ind, "Indestructible skips redundant re-apply on sync");
+    CHECK(brain.remove_driver(0, now), "remove_driver slot 0");
+    CHECK(!adapter.indestructible[veh0.a] && adapter.exists[veh0.a], "remove_driver reverts indestructible and keeps car");
+
+    // B. VehicleCatalog retries lazily after empty catalogGet results and parses Kerosene vehicles.txt fallback.
+    VehicleCatalog catalog;
+    int fetch_calls = 0;
+    catalog.set_catalog_fetcher([&]() -> std::string {
+        ++fetch_calls;
+        if (fetch_calls == 1) return "";
+        if (fetch_calls == 2) return "[]";
+        return "[{\"key\":\"0x4A107770FE63D53A\",\"name\":\"Buffalo STX\"}]";
+    });
+    CHECK(catalog.get_display_name(0x4A107770FE63D53Aull) == "Veh 0xFE63D53A", "empty fetch falls back to short hash");
+    CHECK(catalog.get_display_name(0x4A107770FE63D53Aull) == "Veh 0xFE63D53A", "empty JSON retries lazily");
+    CHECK(catalog.get_display_name(0x4A107770FE63D53Aull) == "Buffalo STX", "populated JSON resolves real name");
+    CHECK(catalog.get_display_name(0x4A107770FE63D53Aull) == "Buffalo STX" && fetch_calls == 3,
+          "cached name avoids re-fetching once populated");
+
+    VehicleCatalog txt_catalog;
+    txt_catalog.set_catalog_fetcher([]() -> std::string { return ""; });
+    auto mock_hash = [](const char* name) -> ModelKey {
+        if (std::strcmp(name, "comet7") == 0) return 0xAAAABBBBCCCCDDDDull;
+        return 0;
+    };
+    const int loaded = txt_catalog.parse_kerosene_vehicles_txt(
+        "# comment\nSports|comet7||title=Comet S2\nSuper|emerus|0x1122334455667788|\n",
+        mock_hash);
+    CHECK(loaded == 2, "parse_kerosene_vehicles_txt parses 2 entries");
+    CHECK(txt_catalog.get_display_name(0xAAAABBBBCCCCDDDDull) == "Comet S2", "title= overrides model name");
+    CHECK(txt_catalog.get_display_name(0x1122334455667788ull) == "Emerus", "explicit hex key pretty-prints model name");
+}
+
+void test_saved_fleets() {
+    using namespace convoy;
+
+    // 1. INI round-trip (10 slots, 64-bit keys, sanitized nicknames, 32-bit part IDs, last_used_slot).
+    SavedFleetStore store;
+    SavedFleetSlot s0;
+    s0.slot_name = "Boss|Pack\nLine";
+    s0.cars.push_back(SavedCarRecord{0x4A107770FE63D53Aull, "Buffalo STX", "Lead|Car\r\n1", {0x11223344u, 0xAABBCCDDu}});
+    s0.cars.push_back(SavedCarRecord{0x1122334455667788ull, "Comet S2", "", {0x00FF00AAu}});
+    CHECK(store.set_slot(0, s0), "set slot 0");
+    SavedFleetSlot s9;
+    s9.slot_name = "Slot Ten";
+    s9.cars.push_back(SavedCarRecord{0x9988776655443322ull, "Emerus", "Tail", {0xDEAD0001u}});
+    CHECK(store.set_slot(9, s9), "set slot 9");
+    store.set_last_used_slot(9);
+
+    SavedFleetStore parsed;
+    CHECK(parsed.parse_ini(store.serialize_ini()), "parse saved fleets INI");
+    CHECK(parsed.last_used_slot() == 9, "last_used_slot round-trips");
+    CHECK(parsed.slot(0).slot_name == "Boss PackLine", "slot name sanitizes | and newlines");
+    CHECK(parsed.slot(0).cars.size() == 2, "slot 0 car count round-trips");
+    CHECK(parsed.slot(0).cars[0].model_key == 0x4A107770FE63D53Aull, "64-bit model key round-trips");
+    CHECK(parsed.slot(0).cars[0].custom_name == "Lead Car1", "nickname sanitizes | and CRLF");
+    CHECK(parsed.slot(0).cars[0].parts.size() == 2 &&
+          parsed.slot(0).cars[0].parts[0] == 0x11223344u &&
+          parsed.slot(0).cars[0].parts[1] == 0xAABBCCDDu, "32-bit part IDs round-trip");
+    CHECK(parsed.slot(9).cars[0].model_key == 0x9988776655443322ull, "slot 9 model key round-trips");
+
+    // 2. Preview formatter (Name (CarModel) vs CarModel, +N more truncation, <= 512 bytes).
+    CHECK(SavedFleetStore::format_slot_preview(parsed.slot(0)) == "Lead Car1 (Buffalo STX) \xE2\x80\xA2 Comet S2",
+          "preview formats named and unnamed cars");
+    SavedFleetSlot big;
+    for (int i = 0; i < 20; ++i) {
+        big.cars.push_back(SavedCarRecord{static_cast<ModelKey>(i + 1), "VeryLongVehicleModelNameXYZ", "SuperLongNicknameABC", {}});
+    }
+    const std::string big_prev = SavedFleetStore::format_slot_preview(big);
+    CHECK(big_prev.size() <= 512, "preview stays within 512 bytes");
+    CHECK(big_prev.find("more") != std::string::npos, "preview appends +N more on truncation");
+
+    // 3. Controller quick-save, empty-fleet refusal, and all-10-full message.
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.speed_mps = 10.0f;
+
+    Diagnostics diag(32, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 2;
+    cfg.warp_enabled = false;
+    ConvoyBrain brain(adapter, diag, cfg);
+    ConvoyController controller(brain, cfg);
+    std::string last_toast;
+    brain.set_notify_callback([&](const char* msg) { last_toast = msg ? msg : ""; });
+    double now = 0.0;
+
+    CHECK(controller.save_current_fleet() == "No active fleet cars to save.", "empty fleet save refused");
+
+    // Adopt 1 street car (slot 0) and save to first empty slot when last_used_slot is unset.
+    EntityRef street_car{7501, 0x1};
+    adapter.exists[7501] = true;
+    adapter.dead[7501] = false;
+    adapter.locked[7501] = false;
+    adapter.entity_pos[7501] = {0.0f, 80.0f, 0.0f};
+    adapter.veh_names[7501] = "Buffalo STX";
+    adapter.vehicle_parts_by_id[7501] = {0xB0000001u, 0xC0000002u};
+    adapter.nearby_vehicles = {street_car};
+    int slot = -1;
+    CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == 0, "adopt street car");
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(controller.save_current_fleet() == "Saved 1 car to Slot 1", "quick-save picks Slot 1");
+    CHECK(controller.save_current_fleet_to_slot(1, "Mid") == "Saved 1 car to Slot 2", "direct save to Slot 2");
+    CHECK(controller.saved_fleet_slot_view(1).slot_name == "Mid", "direct save sets custom name");
+    CHECK(controller.save_current_fleet_to_slot(1, "") == "Saved 1 car to Slot 2", "empty optional name keeps existing");
+    CHECK(controller.saved_fleet_slot_view(1).slot_name == "Mid", "existing name preserved on empty submit");
+    CHECK(controller.save_current_fleet() == "Saved 1 car to Slot 3", "quick-save picks Slot 3 without overwriting Slot 1 or 2");
+    CHECK(controller.save_current_fleet_to_slot(2, "My|Custom\nName") == "Saved 1 car to Slot 3", "custom name sanitized save");
+    CHECK(controller.saved_fleet_slot_view(2).slot_name == "My CustomName", "sanitized custom name stored");
+    CHECK(controller.rename_saved_car(0, 0, "Boss"), "rename saved car 0");
+    CHECK(controller.saved_fleet_slot_view(0).car_display_labels[0] == "Boss (Buffalo STX)", "slot view shows renamed car");
+
+    // Fill slots 3..9 and verify delete message + all-10-full refusal preserving all slots.
+    for (int i = 3; i < 10; ++i) {
+        CHECK(controller.save_current_fleet_to_slot(i).find("to Slot") != std::string::npos, "fill slot");
+    }
+    CHECK(controller.saved_fleet_slot_view(3).slot_name == "Fleet 4", "empty default name becomes Fleet N");
+    CHECK(controller.save_current_fleet() == "All 10 slots full. Use Save Current Fleet As... to overwrite.",
+          "all 10 slots full message refuses overwrite");
+    CHECK(controller.saved_fleet_slot_view(0).car_display_labels[0] == "Boss (Buffalo STX)", "full refusal preserves Slot 1");
+    CHECK(controller.delete_saved_fleet(9) == "Deleted Slot 10", "delete_saved_fleet returns Deleted Slot N");
+    CHECK(controller.saved_fleet_slot_view(9).empty, "deleted slot is empty");
+    CHECK(controller.save_current_fleet() == "Saved 1 car to Slot 10", "next quick-save fills cleared Slot 10");
+
+    // 4. Replace preserves adopted street car and deletes mod-spawned car, then restores parts + nickname.
+    adapter.removed_parts_log.clear();
+    adapter.added_parts_log.clear();
+    diag.clear();
+    brain.spawn_saved_fleet(SavedFleetSlot{"Boss Pack", {SavedCarRecord{0x4A107770FE63D53Aull, "Buffalo STX", "Boss", {0xB0000001u, 0xC0000002u}}}}, true, now);
+    CHECK(adapter.exists[street_car.a], "Replace keeps adopted street car alive");
+    CHECK(!brain.unit(0).vehicle_adopted, "Replace cleared adopted flag on replaced slot");
+
+    // Advance until vehicle spawns, then seed mismatched stock parts {0xA, 0xB} to test diff restore.
+    for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+    const EntityRef spawned_veh = brain.unit(0).vehicle;
+    CHECK(spawned_veh.valid(), "saved car spawned");
+    CHECK(brain.unit(0).custom_name == "Boss", "spawned unit keeps custom_name");
+    adapter.vehicle_parts_by_id[spawned_veh.a] = {0xA0000001u, 0xB0000001u};
+    // Wait 4 frames for apply + 1 frame for verify log.
+    for (int i = 0; i < 8; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.removed_parts_log.size() == 1 && adapter.removed_parts_log[0] == 0xA0000001u,
+          "part restore removes extra part 0xA only");
+    CHECK(adapter.added_parts_log.size() == 1 && adapter.added_parts_log[0] == 0xC0000002u,
+          "part restore adds missing part 0xC only");
+    bool saw_restore_log = false;
+    for (const auto& entry : diag.recent(16)) {
+        if (entry.message.find("saved=2 removed=1 added=1 matched=2") != std::string::npos) saw_restore_log = true;
+    }
+    CHECK(saw_restore_log, "part restore logs saved=2 removed=1 added=1 matched=2");
+
+    // Re-save preserves custom_name.
+    std::vector<SavedCarRecord> recaptured;
+    CHECK(brain.capture_active_fleet(recaptured) && recaptured.size() == 1 && recaptured[0].custom_name == "Boss",
+          "re-capture preserves custom_name");
+
+    // 5. Merge keeps existing car and reports partial spawn on LimitReached (2/4 cars).
+    last_toast.clear();
+    adapter.veh_spawns_started = 0;
+    adapter.veh_spawn_limit_after = 2;
+    SavedFleetSlot four_cars;
+    four_cars.slot_name = "Four";
+    for (int i = 0; i < 4; ++i) {
+        four_cars.cars.push_back(SavedCarRecord{0x2222ull + i, "Car", "", {}});
+    }
+    brain.spawn_saved_fleet(four_cars, false, now);
+    for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+    adapter.veh_spawn_limit_after = -1;
+    CHECK(adapter.exists[spawned_veh.a], "Merge keeps existing active car alive");
+    CHECK(last_toast.find("Spawned 2/4 cars") != std::string::npos, "partial spawn reports Spawned 2/4 cars");
+    CHECK(brain.active_unit_count() == 3, "Merge leaves original 1 + spawned 2 active");
+
+    // Replace with 1 car deletes mod-spawned car.
+    const int del_before = adapter.deleted_count;
+    brain.spawn_saved_fleet(SavedFleetSlot{"One", {SavedCarRecord{0x3333ull, "Car", "", {}}}}, true, now);
+    CHECK(adapter.deleted_count > del_before && !adapter.exists[spawned_veh.a], "Replace deletes mod-spawned car");
+}
+
+void test_wasted_grouped_respawn() {
+    using namespace convoy;
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 100.0f, 0.0f};
+    adapter.player.heading_rad = 0.0f;
+    adapter.player.speed_mps = 12.0f;
+
+    Diagnostics diag(16, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 3;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.warp_enabled = false;
+    cfg.slots[0].crew_count = 1;
+    cfg.slots[1].crew_count = 1;
+    cfg.slots[2].crew_count = 1;
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    std::vector<std::string> toasts;
+    brain.set_notify_callback([&](const char* msg) { toasts.emplace_back(msg); });
+    double now = 0.0;
+
+    // Adopt 3 cars with distinct parts and custom names.
+    const EntityRef vehs[3] = {{9101, 0x1}, {9102, 0x1}, {9103, 0x1}};
+    const char* names[3] = {"Alpha", "Bravo", "Charlie"};
+    const std::vector<uint32_t> parts[3] = {{11u, 12u}, {21u, 22u}, {31u, 32u}};
+    for (int i = 0; i < 3; ++i) {
+        adapter.exists[vehs[i].a] = true;
+        adapter.dead[vehs[i].a] = false;
+        adapter.driveable[vehs[i].a] = true;
+        adapter.locked[vehs[i].a] = false;
+        adapter.entity_pos[vehs[i].a] = {0.0f, 80.0f - static_cast<float>(i) * 15.0f, 0.0f};
+        adapter.vehicle_parts_by_id[vehs[i].a] = parts[i];
+        adapter.nearby_vehicles = {vehs[i]};
+        int slot = -1;
+        CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == i, "adopt car for respawn");
+        const_cast<ConvoyUnit&>(brain.unit(i)).custom_name = names[i];
+    }
+    for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+    for (int i = 0; i < 3; ++i) {
+        CHECK(brain.unit(i).state == UnitState::Escorting, "3 cars reach Escorting");
+    }
+    const uint64_t drv0 = brain.unit(0).crew[0].a;
+    const uint64_t drv1 = brain.unit(1).crew[0].a;
+    const uint64_t drv2 = brain.unit(2).crew[0].a;
+
+    // 1. Die, respawn at hospital with 2 s settle window.
+    adapter.player.alive = false;
+    now += 0.2; brain.tick(0.2, now);
+
+    const float road_h = 1.5707963f; // +90 deg: forward = (-1, 0)
+    adapter.override_safe_ground = true;
+    adapter.mock_safe_ground_pos = {500.0f, 500.0f, 10.0f};
+    adapter.mock_safe_ground_heading_rad = road_h;
+    adapter.override_ground_z = true;
+    adapter.mock_ground_z = 9.5f;
+
+    adapter.warp_calls = 0;
+    adapter.set_velocity_zero_calls = 0;
+    adapter.set_vehicle_on_ground_calls = 0;
+    toasts.clear();
+
+    const EntityRef respawn_ped1{101, 0};
+    adapter.player.alive = true;
+    adapter.player.ped = respawn_ped1;
+    adapter.player.in_vehicle = false;
+    adapter.player.is_driver = false;
+    adapter.player.speed_mps = 0.0f;
+    adapter.player.position = {495.0f, 505.0f, 10.0f};
+    brain.on_load_or_respawn(now);
+
+    // Before 2.0 s settle expires, regroup must NOT fire.
+    for (int i = 0; i < 5; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.warp_calls == 0, "no regroup before 2 s settle window");
+    CHECK(toasts.empty(), "no regroup toast before 2 s settle window");
+
+    // 2. After 2.0 s settle window, all 3 cars regroup neatly along road heading.
+    for (int i = 0; i < 6; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.warp_calls == 3, "all 3 surviving cars teleported in-place");
+    CHECK(adapter.set_velocity_zero_calls == 3, "velocity zeroed for 3 cars");
+    CHECK(adapter.set_vehicle_on_ground_calls == 3, "set_vehicle_on_ground called for 3 cars");
+    CHECK(distance_2d(adapter.entity_pos[vehs[0].a], adapter.entity_pos[vehs[1].a]) >= 7.0f, "spacing 0-1 >= 7.0 m");
+    CHECK(distance_2d(adapter.entity_pos[vehs[1].a], adapter.entity_pos[vehs[2].a]) >= 7.0f, "spacing 1-2 >= 7.0 m");
+    CHECK(std::fabs(adapter.entity_pos[vehs[0].a].z - 10.0f) < 0.05f, "ground Z applied (9.5 + 0.5)");
+    CHECK(std::fabs(adapter.entity_heading[vehs[0].a] - road_h) < 0.01f, "road heading applied");
+    CHECK(brain.unit(0).crew[0].a == drv0 && brain.unit(1).crew[0].a == drv1 && brain.unit(2).crew[0].a == drv2,
+          "drivers preserved on regroup");
+    CHECK(brain.unit(0).custom_name == "Alpha" && brain.unit(1).custom_name == "Bravo" &&
+          brain.unit(2).custom_name == "Charlie", "custom_name preserved on regroup");
+    CHECK(adapter.vehicle_parts_by_id[vehs[0].a] == parts[0] && adapter.vehicle_parts_by_id[vehs[1].a] == parts[1],
+          "vehicle parts preserved on regroup");
+    CHECK(brain.unit(0).is_holding_stay && brain.unit(1).is_holding_stay && brain.unit(2).is_holding_stay,
+          "respawned cars stay in Hold");
+    CHECK(!toasts.empty() && toasts.back() == "Regrouped 3 cars nearby. Drive off to roll (or press Follow).",
+          "full regroup toast matches");
+
+    // 4. Auto-resume on drive: on-foot keeps Hold; entering at < 1.5 m/s keeps Hold; >= 1.5 m/s resumes Clip A.
+    for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).is_holding_stay, "staying on foot keeps cars in Hold");
+
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.speed_mps = 0.5f;
+    for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).is_holding_stay, "slow drive < 1.5 m/s keeps cars in Hold");
+
+    adapter.player.speed_mps = 1.5f;
+    for (int i = 0; i < 8; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(!brain.unit(0).is_holding_stay, "driving >= 1.5 m/s clears respawn Hold");
+    CHECK(adapter.last_follow_target_ped_by_driver[drv0] == respawn_ped1,
+          "auto-resume targets new player.ped handle");
+
+    // 3. Wrecked vehicle: 1 of 3 destroyed/non-driveable -> only 2 move, toast reports 2/3.
+    adapter.dead[vehs[2].a] = true;
+    adapter.driveable[vehs[2].a] = false;
+    const Vec3 wreck_pos = adapter.entity_pos[vehs[2].a];
+    adapter.warp_calls = 0;
+    toasts.clear();
+
+    adapter.player.alive = false;
+    now += 0.2; brain.tick(0.2, now);
+    adapter.player.alive = true;
+    adapter.player.ped = {102, 0};
+    adapter.player.in_vehicle = false;
+    adapter.player.is_driver = false;
+    adapter.player.speed_mps = 0.0f;
+    brain.on_load_or_respawn(now);
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+    CHECK(adapter.warp_calls == 2, "only 2 surviving cars move");
+    CHECK(distance_3d(adapter.entity_pos[vehs[2].a], wreck_pos) < 0.01f, "wrecked car untouched");
+    CHECK(!toasts.empty() && toasts.back() == "Fleet regrouped nearby (2/3). Drive off to roll (or press Follow).",
+          "partial regroup toast reports 2/3");
+
+    // 5. Manual Hold override clears respawn_parked_hold_ so driving leaves fleet parked.
+    brain.set_fleet_hold(true);
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.speed_mps = 10.0f;
+    for (int i = 0; i < 6; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(brain.unit(0).is_holding_stay && brain.unit(1).is_holding_stay,
+          "manual Hold overrides auto-resume");
+
+    // 6. Empty fleet: dying and respawning emits no regroup calls or toast.
+    MockAdapter empty_adapter;
+    empty_adapter.player.valid = true;
+    empty_adapter.player.alive = true;
+    empty_adapter.player.ped = {200, 0};
+    Diagnostics empty_diag(8, 0.0);
+    ConvoyConfig empty_cfg;
+    ConvoyBrain empty_brain(empty_adapter, empty_diag, empty_cfg);
+    int empty_toasts = 0;
+    empty_brain.set_notify_callback([&](const char*) { ++empty_toasts; });
+    double enow = 0.0;
+    empty_adapter.player.alive = false;
+    enow += 0.2; empty_brain.tick(0.2, enow);
+    empty_adapter.player.alive = true;
+    empty_adapter.player.ped = {201, 0};
+    empty_brain.on_load_or_respawn(enow);
+    for (int i = 0; i < 12; ++i) { enow += 0.2; empty_brain.tick(0.2, enow); }
+    CHECK(empty_adapter.warp_calls == 0, "empty fleet emits no regroup calls");
+    CHECK(empty_toasts == 0, "empty fleet emits no regroup toast");
+
+    // 7. Standoff Case A (node lands directly on player.position) and Case B (node 5 m ahead).
+    auto run_standoff_case = [&](const char* label, const Vec3& player_pos, const Vec3& node_pos, float node_heading) {
+        MockAdapter sa;
+        sa.player.valid = true;
+        sa.player.alive = true;
+        sa.player.ped = {300, 0};
+        sa.player.vehicle = {301, 0};
+        sa.player.in_vehicle = true;
+        sa.player.is_driver = true;
+        sa.player.position = {0.0f, 100.0f, 0.0f};
+        sa.player.heading_rad = 0.0f;
+        sa.player.speed_mps = 10.0f;
+        sa.override_safe_ground = true;
+        sa.mock_safe_ground_pos = node_pos;
+        sa.mock_safe_ground_heading_rad = node_heading;
+
+        Diagnostics sdiag(8, 0.0);
+        ConvoyConfig scfg;
+        scfg.escort_vehicle_count = 3;
+        scfg.formation_preset = FormationPreset::ColumnTrail;
+        scfg.warp_enabled = false;
+        scfg.slots[0].crew_count = 1;
+        scfg.slots[1].crew_count = 1;
+        scfg.slots[2].crew_count = 1;
+        ConvoyBrain sbrain(sa, sdiag, scfg);
+        double snow = 0.0;
+
+        const EntityRef svehs[3] = {{9201, 0x1}, {9202, 0x1}, {9203, 0x1}};
+        for (int i = 0; i < 3; ++i) {
+            sa.exists[svehs[i].a] = true;
+            sa.dead[svehs[i].a] = false;
+            sa.driveable[svehs[i].a] = true;
+            sa.locked[svehs[i].a] = false;
+            sa.entity_pos[svehs[i].a] = {0.0f, 80.0f - static_cast<float>(i) * 15.0f, 0.0f};
+            sa.nearby_vehicles = {svehs[i]};
+            int slot = -1;
+            CHECK(sbrain.adopt_closest_vehicle(snow, &slot) == AdoptResult::Adopted && slot == i, label);
+        }
+        for (int i = 0; i < 20; ++i) { snow += 0.2; sbrain.tick(0.2, snow); }
+
+        sa.player.alive = false;
+        snow += 0.2; sbrain.tick(0.2, snow);
+        sa.player.alive = true;
+        sa.player.ped = {310, 0};
+        sa.player.in_vehicle = false;
+        sa.player.is_driver = false;
+        sa.player.speed_mps = 0.0f;
+        sa.player.position = player_pos;
+        sbrain.on_load_or_respawn(snow);
+        for (int i = 0; i < 12; ++i) { snow += 0.2; sbrain.tick(0.2, snow); }
+
+        for (int i = 0; i < 3; ++i) {
+            CHECK(distance_2d(sa.entity_pos[svehs[i].a], player_pos) >= 8.0f, label);
+            for (int j = i + 1; j < 3; ++j) {
+                CHECK(distance_2d(sa.entity_pos[svehs[i].a], sa.entity_pos[svehs[j].a]) >= 7.0f, label);
+            }
+        }
+    };
+
+    // Case A: node directly on player.
+    run_standoff_case("standoff Case A: node on player", {200.0f, 200.0f, 5.0f}, {200.0f, 200.0f, 5.0f}, 0.0f);
+    // Case B: node 5.0 m ahead of player along heading 0 (+Y).
+    run_standoff_case("standoff Case B: node 5m ahead", {200.0f, 200.0f, 5.0f}, {200.0f, 205.0f, 5.0f}, 0.0f);
+
+    // 8. Full parked swap + lot clustering (3 close spots + 1 outlier > 25 m from seed).
+    {
+        MockAdapter pa;
+        pa.player.valid = true;
+        pa.player.alive = true;
+        pa.player.ped = {400, 0};
+        pa.player.vehicle = {401, 0};
+        pa.player.in_vehicle = true;
+        pa.player.is_driver = true;
+        pa.player.position = {0.0f, 100.0f, 0.0f};
+        pa.player.heading_rad = 0.0f;
+        pa.player.speed_mps = 10.0f;
+        pa.override_safe_ground = true;
+        pa.mock_safe_ground_pos = {200.0f, 200.0f, 5.0f};
+        pa.mock_safe_ground_heading_rad = 0.0f;
+
+        Diagnostics pdiag(8, 0.0);
+        ConvoyConfig pcfg;
+        pcfg.escort_vehicle_count = 3;
+        pcfg.formation_preset = FormationPreset::ColumnTrail;
+        pcfg.warp_enabled = false;
+        pcfg.slots[0].crew_count = 1;
+        pcfg.slots[1].crew_count = 1;
+        pcfg.slots[2].crew_count = 1;
+        ConvoyBrain pbrain(pa, pdiag, pcfg);
+        double pnow = 0.0;
+
+        const EntityRef pvehs[3] = {{9301, 0x1}, {9302, 0x1}, {9303, 0x1}};
+        const char* pnames[3] = {"LotA", "LotB", "LotC"};
+        const std::vector<uint32_t> pparts[3] = {{101u}, {102u}, {103u}};
+        for (int i = 0; i < 3; ++i) {
+            pa.exists[pvehs[i].a] = true;
+            pa.dead[pvehs[i].a] = false;
+            pa.driveable[pvehs[i].a] = true;
+            pa.locked[pvehs[i].a] = false;
+            pa.entity_pos[pvehs[i].a] = {0.0f, 80.0f - static_cast<float>(i) * 15.0f, 0.0f};
+            pa.vehicle_parts_by_id[pvehs[i].a] = pparts[i];
+            pa.nearby_vehicles = {pvehs[i]};
+            int slot = -1;
+            CHECK(pbrain.adopt_closest_vehicle(pnow, &slot) == AdoptResult::Adopted && slot == i, "parked swap adopt");
+            const_cast<ConvoyUnit&>(pbrain.unit(i)).custom_name = pnames[i];
+        }
+        for (int i = 0; i < 20; ++i) { pnow += 0.2; pbrain.tick(0.2, pnow); }
+        const uint64_t pdrvs[3] = {pbrain.unit(0).crew[0].a, pbrain.unit(1).crew[0].a, pbrain.unit(2).crew[0].a};
+
+        // 3 spots clustered near (212, 200, 7.0) + 1 outlier at (255, 200) (> 25 m from seed)
+        // + 1 car 2 levels below player (dz = -6.5 m) ignored by scan
+        // + 1 car 1 deck below seed (z = 3.5 -> |3.5 - 5.0| <= 2.5 passes scan, |3.5 - 7.0| = 3.5 > 2.5 excluded by cluster).
+        const ParkedSpotCandidate spot0{{7001, 0x2}, {212.0f, 200.0f, 7.0f}, 0.5f};
+        const ParkedSpotCandidate spot1{{7002, 0x2}, {216.0f, 200.0f, 6.5f}, 1.0f};
+        const ParkedSpotCandidate spot2{{7003, 0x2}, {220.0f, 200.0f, 6.0f}, 1.5f};
+        const ParkedSpotCandidate outlier{{7099, 0x2}, {255.0f, 200.0f, 7.0f}, 2.0f};
+        const ParkedSpotCandidate below_scan{{7098, 0x2}, {212.0f, 200.0f, -1.5f}, 0.0f};
+        const ParkedSpotCandidate below_deck{{7097, 0x2}, {214.0f, 200.0f, 3.5f}, 0.0f};
+        pa.mock_parked_spots = {outlier, below_scan, below_deck, spot2, spot0, spot1};
+        for (const auto& s : pa.mock_parked_spots) pa.exists[s.vehicle.a] = true;
+
+        pa.player.alive = false;
+        pnow += 0.2; pbrain.tick(0.2, pnow);
+        pa.player.alive = true;
+        pa.player.ped = {410, 0};
+        pa.player.in_vehicle = false;
+        pa.player.is_driver = false;
+        pa.player.speed_mps = 0.0f;
+        pa.player.position = {200.0f, 200.0f, 5.0f};
+        pbrain.on_load_or_respawn(pnow);
+        for (int i = 0; i < 12; ++i) { pnow += 0.2; pbrain.tick(0.2, pnow); }
+
+        CHECK(pa.deleted_ambient_ids.size() == 3, "exactly 3 clustered ambient cars deleted");
+        CHECK(pa.exists[outlier.vehicle.a], "outlier > 25 m from seed not deleted");
+        CHECK(pa.exists[below_scan.vehicle.a], "car 2 levels below (dz = -6.5 m) ignored by scan");
+        CHECK(pa.exists[below_deck.vehicle.a], "car 1 deck below seed (dz = -3.5 m) excluded by cluster");
+        const ParkedSpotCandidate expected[3] = {spot0, spot1, spot2};
+        for (int i = 0; i < 3; ++i) {
+            CHECK(distance_3d(pa.entity_pos[pvehs[i].a], expected[i].position) < 0.01f, "escort placed at exact parked spot");
+            CHECK(std::fabs(pa.entity_heading[pvehs[i].a] - expected[i].heading_rad) < 0.01f, "escort matches parked heading");
+            CHECK(pbrain.unit(i).crew[0].a == pdrvs[i], "parked swap preserves driver");
+            CHECK(pbrain.unit(i).custom_name == pnames[i], "parked swap preserves custom_name");
+            CHECK(pa.vehicle_parts_by_id[pvehs[i].a] == pparts[i], "parked swap preserves parts");
+            CHECK(pbrain.unit(i).is_holding_stay, "parked swap keeps Hold state");
+        }
+    }
+
+    // 9. Partial swap + failed delete skip + non-overlapping road fallback.
+    {
+        MockAdapter fa;
+        fa.player.valid = true;
+        fa.player.alive = true;
+        fa.player.ped = {500, 0};
+        fa.player.vehicle = {501, 0};
+        fa.player.in_vehicle = true;
+        fa.player.is_driver = true;
+        fa.player.position = {0.0f, 100.0f, 0.0f};
+        fa.player.heading_rad = 0.0f;
+        fa.player.speed_mps = 10.0f;
+        fa.override_safe_ground = true;
+        fa.mock_safe_ground_pos = {200.0f, 200.0f, 5.0f};
+        fa.mock_safe_ground_heading_rad = 0.0f;
+
+        Diagnostics fdiag(8, 0.0);
+        ConvoyConfig fcfg;
+        fcfg.escort_vehicle_count = 3;
+        fcfg.formation_preset = FormationPreset::ColumnTrail;
+        fcfg.warp_enabled = false;
+        fcfg.slots[0].crew_count = 1;
+        fcfg.slots[1].crew_count = 1;
+        fcfg.slots[2].crew_count = 1;
+        ConvoyBrain fbrain(fa, fdiag, fcfg);
+        double fnow = 0.0;
+
+        const EntityRef fvehs[3] = {{9401, 0x1}, {9402, 0x1}, {9403, 0x1}};
+        for (int i = 0; i < 3; ++i) {
+            fa.exists[fvehs[i].a] = true;
+            fa.dead[fvehs[i].a] = false;
+            fa.driveable[fvehs[i].a] = true;
+            fa.locked[fvehs[i].a] = false;
+            fa.entity_pos[fvehs[i].a] = {0.0f, 80.0f - static_cast<float>(i) * 15.0f, 0.0f};
+            fa.nearby_vehicles = {fvehs[i]};
+            int slot = -1;
+            CHECK(fbrain.adopt_closest_vehicle(fnow, &slot) == AdoptResult::Adopted && slot == i, "partial swap adopt");
+        }
+        for (int i = 0; i < 20; ++i) { fnow += 0.2; fbrain.tick(0.2, fnow); }
+
+        // 1 spot whose delete fails (closest) + 1 valid spot directly on the fallback line (200, 192).
+        const ParkedSpotCandidate fail_spot{{8001, 0x2}, {200.0f, 190.0f, 5.0f}, 0.7f};
+        const ParkedSpotCandidate ok_spot{{8002, 0x2}, {200.0f, 186.0f, 5.0f}, 0.9f};
+        fa.mock_parked_spots = {fail_spot, ok_spot};
+        fa.exists[fail_spot.vehicle.a] = true;
+        fa.exists[ok_spot.vehicle.a] = true;
+        fa.fail_delete_ambient_ids[fail_spot.vehicle.a] = true;
+
+        const Vec3 player_pos{200.0f, 200.0f, 5.0f};
+        fa.player.alive = false;
+        fnow += 0.2; fbrain.tick(0.2, fnow);
+        fa.player.alive = true;
+        fa.player.ped = {510, 0};
+        fa.player.in_vehicle = false;
+        fa.player.is_driver = false;
+        fa.player.speed_mps = 0.0f;
+        fa.player.position = player_pos;
+        fbrain.on_load_or_respawn(fnow);
+        for (int i = 0; i < 12; ++i) { fnow += 0.2; fbrain.tick(0.2, fnow); }
+
+        CHECK(fa.deleted_ambient_ids.size() == 1 && fa.deleted_ambient_ids[0] == ok_spot.vehicle.a,
+              "only valid parked spot deleted");
+        CHECK(distance_3d(fa.entity_pos[fvehs[0].a], ok_spot.position) < 0.01f,
+              "escort 0 takes valid parked spot, skipping failed delete");
+        CHECK(distance_2d(fa.entity_pos[fvehs[1].a], fail_spot.position) >= 1.0f &&
+              distance_2d(fa.entity_pos[fvehs[2].a], fail_spot.position) >= 1.0f,
+              "no escort placed on failed-delete spot");
+        CHECK(distance_2d(fa.entity_pos[fvehs[1].a], player_pos) >= 8.0f &&
+              distance_2d(fa.entity_pos[fvehs[2].a], player_pos) >= 8.0f,
+              "fallback cars clear 8 m player standoff");
+        CHECK(distance_2d(fa.entity_pos[fvehs[1].a], fa.entity_pos[fvehs[0].a]) >= 6.0f &&
+              distance_2d(fa.entity_pos[fvehs[2].a], fa.entity_pos[fvehs[0].a]) >= 6.0f,
+              "fallback cars clear 6 m from parked escort");
+        CHECK(distance_2d(fa.entity_pos[fvehs[1].a], fa.entity_pos[fvehs[2].a]) >= 7.0f,
+              "fallback cars keep >= 7 m gap");
+    }
+}
+
+void test_busted_and_fade_regroup() {
+    using namespace convoy;
+    auto count_call = [](const std::vector<std::string>& log, const char* name) -> int {
+        int n = 0;
+        for (const auto& s : log) {
+            if (s == name) ++n;
+        }
+        return n;
+    };
+
+    // 1. Busted / relocated fade (alive throughout) + pending spawn pause.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {600, 0};
+        adapter.player.vehicle = {601, 0};
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.player.heading_rad = 0.0f;
+        adapter.player.speed_mps = 12.0f;
+        adapter.override_safe_ground = true;
+        adapter.mock_safe_ground_pos = {500.0f, 0.0f, 5.0f};
+        adapter.mock_safe_ground_heading_rad = 0.0f;
+
+        Diagnostics diag(16, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 3;
+        cfg.formation_preset = FormationPreset::ColumnTrail;
+        cfg.warp_enabled = false;
+        for (int i = 0; i < 4; ++i) cfg.slots[i].crew_count = 1;
+        ConvoyBrain brain(adapter, diag, cfg);
+        std::vector<std::string> toasts;
+        brain.set_notify_callback([&](const char* msg) { toasts.emplace_back(msg); });
+        double now = 0.0;
+
+        const EntityRef vehs[3] = {{9501, 0x1}, {9502, 0x1}, {9503, 0x1}};
+        for (int i = 0; i < 3; ++i) {
+            adapter.exists[vehs[i].a] = true;
+            adapter.dead[vehs[i].a] = false;
+            adapter.driveable[vehs[i].a] = true;
+            adapter.locked[vehs[i].a] = false;
+            adapter.entity_pos[vehs[i].a] = {0.0f, -10.0f - static_cast<float>(i) * 10.0f, 0.0f};
+            adapter.nearby_vehicles = {vehs[i]};
+            int slot = -1;
+            CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == i, "busted adopt");
+        }
+        for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+        for (int i = 0; i < 3; ++i) {
+            CHECK(brain.unit(i).state == UnitState::Escorting, "busted 3 cars Escorting");
+        }
+
+        // Queue pending spawn in slot 3 to confirm spawner_.tick() pauses while fading.
+        const EntityRef veh3{9504, 0x1};
+        adapter.exists[veh3.a] = true;
+        adapter.dead[veh3.a] = false;
+        adapter.driveable[veh3.a] = true;
+        adapter.locked[veh3.a] = false;
+        adapter.entity_pos[veh3.a] = {0.0f, -45.0f, 0.0f};
+        adapter.nearby_vehicles = {veh3};
+        int slot3 = -1;
+        CHECK(brain.adopt_closest_vehicle(now, &slot3) == AdoptResult::Adopted && slot3 == 3, "slot 3 pending spawn");
+        CHECK(brain.unit(3).state == UnitState::Spawning, "slot 3 starts Spawning");
+
+        // Fade starts at (0, 0) with player alive.
+        adapter.call_log.clear();
+        adapter.warp_calls = 0;
+        toasts.clear();
+        adapter.mock_fading = true;
+        for (int i = 0; i < 3; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(count_call(adapter.call_log, "clear_ped_tasks") == 3, "fade stops Clip A once across 3 mounted units");
+        CHECK(!brain.unit(0).is_holding_stay, "fade start does not set is_holding_stay");
+        CHECK(brain.unit(3).state == UnitState::Spawning, "spawner_.tick() paused while fading");
+
+        // Player relocated to (500, 0) and fade ends; must wait 1.5 s post-fade settle.
+        adapter.player.position = {500.0f, 0.0f, 5.0f};
+        adapter.player.in_vehicle = false;
+        adapter.player.is_driver = false;
+        adapter.player.speed_mps = 0.0f;
+        adapter.mock_fading = false;
+        for (int i = 0; i < 5; ++i) { now += 0.2; brain.tick(0.2, now); } // 1.0 s < 1.5 s
+        CHECK(adapter.warp_calls == 0, "no Busted regroup before 1.5 s post-fade settle");
+
+        for (int i = 0; i < 5; ++i) { now += 0.2; brain.tick(0.2, now); } // past 1.5 s
+        CHECK(adapter.warp_calls >= 3, "Busted relocated fade regroups surviving cars");
+        CHECK(distance_2d(adapter.entity_pos[vehs[0].a], {500.0f, 0.0f, 5.0f}) >= 8.0f, "regroup near (500, 0) with standoff");
+        CHECK(brain.unit(0).is_holding_stay && brain.unit(1).is_holding_stay && brain.unit(2).is_holding_stay,
+              "Busted regroup sets Hold");
+        CHECK(!toasts.empty(), "Busted regroup emits toast");
+
+        // Driving >= 1.5 m/s clears respawn_parked_hold_.
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.speed_mps = 2.0f;
+        for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(!brain.unit(0).is_holding_stay, "driving >= 1.5 m/s auto-resumes after Busted regroup");
+    }
+
+    // 2. Local same-spot fade (< 50 m): no regroup, no toast, Hold stays false, Clip A resumes.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {610, 0};
+        adapter.player.vehicle = {611, 0};
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.player.heading_rad = 0.0f;
+        adapter.player.speed_mps = 10.0f;
+
+        Diagnostics diag(8, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.formation_preset = FormationPreset::ColumnTrail;
+        cfg.warp_enabled = false;
+        cfg.slots[0].crew_count = 1;
+        ConvoyBrain brain(adapter, diag, cfg);
+        int toasts = 0;
+        brain.set_notify_callback([&](const char*) { ++toasts; });
+        double now = 0.0;
+
+        const EntityRef veh0{9511, 0x1};
+        adapter.exists[veh0.a] = true;
+        adapter.dead[veh0.a] = false;
+        adapter.driveable[veh0.a] = true;
+        adapter.locked[veh0.a] = false;
+        adapter.entity_pos[veh0.a] = {0.0f, -12.0f, 0.0f};
+        adapter.nearby_vehicles = {veh0};
+        int slot = -1;
+        CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted, "local fade adopt");
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+        const int chase_before = adapter.companion_follow_calls;
+
+        adapter.warp_calls = 0;
+        toasts = 0;
+        adapter.mock_fading = true;
+        now += 0.2; brain.tick(0.2, now);
+        adapter.player.position = {15.0f, 0.0f, 0.0f};
+        adapter.mock_fading = false;
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(adapter.warp_calls == 0, "local fade triggers no regroup");
+        CHECK(toasts == 0, "local fade emits no toast");
+        CHECK(!brain.unit(0).is_holding_stay, "local fade keeps is_holding_stay false");
+        CHECK(adapter.companion_follow_calls > chase_before, "local fade resumes Clip A");
+    }
+
+    // 3. Wasted + fade combo: waits until fade clears AND both settle windows expire.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {620, 0};
+        adapter.player.vehicle = {621, 0};
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.player.heading_rad = 0.0f;
+        adapter.player.speed_mps = 10.0f;
+        adapter.override_safe_ground = true;
+        adapter.mock_safe_ground_pos = {500.0f, 0.0f, 5.0f};
+        adapter.mock_safe_ground_heading_rad = 0.0f;
+
+        Diagnostics diag(8, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.formation_preset = FormationPreset::ColumnTrail;
+        cfg.warp_enabled = false;
+        cfg.slots[0].crew_count = 1;
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+
+        const EntityRef veh0{9521, 0x1};
+        adapter.exists[veh0.a] = true;
+        adapter.dead[veh0.a] = false;
+        adapter.driveable[veh0.a] = true;
+        adapter.locked[veh0.a] = false;
+        adapter.entity_pos[veh0.a] = {0.0f, -12.0f, 0.0f};
+        adapter.nearby_vehicles = {veh0};
+        int slot = -1;
+        CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted, "wasted+fade adopt");
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        adapter.warp_calls = 0;
+        adapter.player.alive = false;
+        adapter.mock_fading = true;
+        now += 0.2; brain.tick(0.2, now);
+
+        // Revive while still faded.
+        adapter.player.alive = true;
+        adapter.player.ped = {622, 0};
+        adapter.player.position = {500.0f, 0.0f, 5.0f};
+        adapter.player.in_vehicle = false;
+        adapter.player.is_driver = false;
+        adapter.player.speed_mps = 0.0f;
+        brain.on_load_or_respawn(now);
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(adapter.warp_calls == 0, "wasted+fade does not regroup while still faded");
+
+        adapter.mock_fading = false;
+        for (int i = 0; i < 5; ++i) { now += 0.2; brain.tick(0.2, now); } // 1.0 s < 1.5 s post-fade settle
+        CHECK(adapter.warp_calls == 0, "wasted+fade waits for post-fade settle");
+
+        for (int i = 0; i < 6; ++i) { now += 0.2; brain.tick(0.2, now); } // past 1.5 s
+        CHECK(adapter.warp_calls == 1, "wasted+fade regroups after fade and settle expire");
+    }
+
+    // 4. Empty fleet fade: 500 m relocation across fade emits no regroup or toast.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {630, 0};
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        Diagnostics diag(8, 0.0);
+        ConvoyConfig cfg;
+        ConvoyBrain brain(adapter, diag, cfg);
+        int toasts = 0;
+        brain.set_notify_callback([&](const char*) { ++toasts; });
+        double now = 0.0;
+
+        now += 0.2; brain.tick(0.2, now);
+        adapter.mock_fading = true;
+        now += 0.2; brain.tick(0.2, now);
+        adapter.player.position = {500.0f, 0.0f, 0.0f};
+        adapter.mock_fading = false;
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(adapter.warp_calls == 0, "empty fleet fade triggers no regroup");
+        CHECK(toasts == 0, "empty fleet fade emits no toast");
+    }
+
+    // 5. Pre-fade pos hygiene: invalid player on fade-start uses last_valid_player_pos_, not (0, 0, 0).
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {640, 0};
+        adapter.player.vehicle = {641, 0};
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.position = {100.0f, 100.0f, 0.0f};
+        adapter.player.heading_rad = 0.0f;
+        adapter.player.speed_mps = 10.0f;
+
+        Diagnostics diag(8, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.formation_preset = FormationPreset::ColumnTrail;
+        cfg.warp_enabled = false;
+        cfg.slots[0].crew_count = 1;
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+
+        const EntityRef veh0{9541, 0x1};
+        adapter.exists[veh0.a] = true;
+        adapter.dead[veh0.a] = false;
+        adapter.driveable[veh0.a] = true;
+        adapter.locked[veh0.a] = false;
+        adapter.entity_pos[veh0.a] = {100.0f, 88.0f, 0.0f};
+        adapter.nearby_vehicles = {veh0};
+        int slot = -1;
+        CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted, "pre-fade hygiene adopt");
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        adapter.warp_calls = 0;
+        adapter.player.valid = false;
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.mock_fading = true;
+        now += 0.2; brain.tick(0.2, now);
+
+        adapter.player.valid = true;
+        adapter.player.position = {110.0f, 100.0f, 0.0f}; // 10 m from (100,100), > 50 m from (0,0)
+        adapter.mock_fading = false;
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(adapter.warp_calls == 0, "pre-fade hygiene uses last_valid_player_pos_, no false regroup");
+    }
+
+    // 6. pop filter predicate: 1..6 allowed, 0 / 7 / 8 rejected.
+    CHECK(!is_allowed_parked_pop_type(0u), "pop=0 rejected");
+    CHECK(is_allowed_parked_pop_type(1u), "pop=1 accepted");
+    CHECK(is_allowed_parked_pop_type(5u), "pop=5 accepted");
+    CHECK(is_allowed_parked_pop_type(6u), "pop=6 accepted");
+    CHECK(!is_allowed_parked_pop_type(7u), "pop=7 (mission) rejected");
+    CHECK(!is_allowed_parked_pop_type(8u), "pop=8 (delivery/scene) rejected");
+
+    // 7. Manual debug trigger with 0 active cars.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {700, 0};
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.mock_parked_spots = {{{7101, 0x2}, {15.0f, 0.0f, 0.0f}, 0.0f}};
+        adapter.exists[7101] = true;
+        Diagnostics diag(8, 0.0);
+        ConvoyConfig cfg;
+        ConvoyBrain brain(adapter, diag, cfg);
+        ConvoyController ctrl(brain, cfg);
+        std::string toasted;
+        brain.set_notify_callback([&](const char* msg) { toasted = msg; });
+        const std::string res = ctrl.test_regroup_nearby();
+        CHECK(res == "No active fleet cars to regroup.", "empty manual regroup message");
+        CHECK(toasted == res, "empty manual regroup notifies user");
+        CHECK(adapter.deleted_ambient_ids.empty(), "empty manual regroup deletes 0 cars");
+        CHECK(!brain.is_fleet_holding(), "empty manual regroup leaves Hold false");
+    }
+
+    // 8. Manual debug trigger with 3 active cars and 3 valid spots + 1 failed-delete spot.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {720, 0};
+        adapter.player.vehicle = {721, 0};
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.player.heading_rad = 0.0f;
+        adapter.player.speed_mps = 10.0f;
+        adapter.override_safe_ground = true;
+        adapter.mock_safe_ground_pos = {0.0f, 0.0f, 0.0f};
+        adapter.mock_safe_ground_heading_rad = 0.0f;
+
+        Diagnostics diag(16, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 3;
+        cfg.formation_preset = FormationPreset::ColumnTrail;
+        cfg.warp_enabled = false;
+        for (int i = 0; i < 3; ++i) cfg.slots[i].crew_count = 1;
+        ConvoyBrain brain(adapter, diag, cfg);
+        ConvoyController ctrl(brain, cfg);
+        double now = 0.0;
+
+        const EntityRef vehs[3] = {{9601, 0x1}, {9602, 0x1}, {9603, 0x1}};
+        for (int i = 0; i < 3; ++i) {
+            adapter.exists[vehs[i].a] = true;
+            adapter.dead[vehs[i].a] = false;
+            adapter.driveable[vehs[i].a] = true;
+            adapter.locked[vehs[i].a] = false;
+            adapter.entity_pos[vehs[i].a] = {0.0f, -15.0f - static_cast<float>(i) * 10.0f, 0.0f};
+            adapter.nearby_vehicles = {vehs[i]};
+            int slot = -1;
+            CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == i, "manual regroup adopt");
+        }
+        for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        const ParkedSpotCandidate s_fail{{7300, 0x2}, {10.0f, 0.0f, 0.0f}, 0.0f};
+        const ParkedSpotCandidate s1{{7301, 0x2}, {14.0f, 0.0f, 0.0f}, 0.3f};
+        const ParkedSpotCandidate s2{{7302, 0x2}, {18.0f, 0.0f, 0.0f}, 0.6f};
+        const ParkedSpotCandidate s3{{7303, 0x2}, {22.0f, 0.0f, 0.0f}, 0.9f};
+        adapter.mock_parked_spots = {s_fail, s1, s2, s3};
+        for (const auto& s : adapter.mock_parked_spots) adapter.exists[s.vehicle.a] = true;
+        adapter.fail_delete_ambient_ids[s_fail.vehicle.a] = true;
+
+        std::string toasted;
+        brain.set_notify_callback([&](const char* msg) { toasted = msg; });
+        const std::string res = ctrl.test_regroup_nearby();
+        CHECK(res == "Test regroup: replaced 3/3 (found 4, fallback 0, skipped 1).",
+              "manual regroup reports exact counts");
+        CHECK(toasted == res, "manual regroup toast matches status string");
+        CHECK(brain.unit(0).is_holding_stay && brain.unit(1).is_holding_stay && brain.unit(2).is_holding_stay,
+              "manual regroup sets Hold");
+        CHECK(adapter.deleted_ambient_ids.size() == 3, "manual regroup deleted 3 ambient cars");
+
+        // Driving >= 1.5 m/s clears respawn_parked_hold_.
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.speed_mps = 2.0f;
+        for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(!brain.unit(0).is_holding_stay, "manual regroup sets respawn_parked_hold_ for auto-resume");
+    }
+
+    // 9. Deferred same-frame DOES_ENTITY_EXIST regression: ref cleared -> replaced=3, fallback=0, skipped=0.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {800, 0};
+        adapter.player.vehicle = {801, 0};
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.player.heading_rad = 0.0f;
+        adapter.player.speed_mps = 10.0f;
+        adapter.override_safe_ground = true;
+        adapter.mock_safe_ground_pos = {0.0f, 0.0f, 0.0f};
+        adapter.mock_safe_ground_heading_rad = 0.0f;
+        adapter.keep_exists_after_ambient_delete = true;
+
+        Diagnostics diag(16, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 3;
+        cfg.formation_preset = FormationPreset::ColumnTrail;
+        cfg.warp_enabled = false;
+        for (int i = 0; i < 3; ++i) cfg.slots[i].crew_count = 1;
+        ConvoyBrain brain(adapter, diag, cfg);
+        ConvoyController ctrl(brain, cfg);
+        double now = 0.0;
+
+        const EntityRef vehs[3] = {{9701, 0x1}, {9702, 0x1}, {9703, 0x1}};
+        for (int i = 0; i < 3; ++i) {
+            adapter.exists[vehs[i].a] = true;
+            adapter.dead[vehs[i].a] = false;
+            adapter.driveable[vehs[i].a] = true;
+            adapter.locked[vehs[i].a] = false;
+            adapter.entity_pos[vehs[i].a] = {0.0f, -15.0f - static_cast<float>(i) * 10.0f, 0.0f};
+            adapter.nearby_vehicles = {vehs[i]};
+            int slot = -1;
+            CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == i, "deferred delete adopt");
+        }
+        for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        const ParkedSpotCandidate s1{{7401, 0x2}, {12.0f, 0.0f, 2.0f}, 0.4f};
+        const ParkedSpotCandidate s2{{7402, 0x2}, {16.0f, 0.0f, 2.0f}, 0.8f};
+        const ParkedSpotCandidate s3{{7403, 0x2}, {20.0f, 0.0f, 2.0f}, 1.2f};
+        adapter.mock_parked_spots = {s1, s2, s3};
+        for (const auto& s : adapter.mock_parked_spots) adapter.exists[s.vehicle.a] = true;
+
+        const std::string res = ctrl.test_regroup_nearby();
+        CHECK(res == "Test regroup: replaced 3/3 (found 3, fallback 0, skipped 0).",
+              "deferred same-frame delete reports replaced 3/3");
+        const ParkedSpotCandidate expected[3] = {s1, s2, s3};
+        for (int i = 0; i < 3; ++i) {
+            CHECK(adapter.exists[expected[i].vehicle.a], "ambient still exists synchronously in mock");
+            CHECK(distance_3d(adapter.entity_pos[vehs[i].a], expected[i].position) < 0.01f,
+                  "escort lands at exact saved spot pos");
+            CHECK(std::fabs(adapter.entity_heading[vehs[i].a] - expected[i].heading_rad) < 0.01f,
+                  "escort lands at exact saved spot heading");
+        }
+    }
+
+    // 10. kMaxSkippedDeletes = 3 cap: 10 failing spots stop after 3 attempts, fallback clears 8 m standoff.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {820, 0};
+        adapter.player.vehicle = {821, 0};
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.player.heading_rad = 0.0f;
+        adapter.player.speed_mps = 10.0f;
+        adapter.override_safe_ground = true;
+        adapter.mock_safe_ground_pos = {0.0f, 0.0f, 0.0f};
+        adapter.mock_safe_ground_heading_rad = 0.0f;
+
+        Diagnostics diag(16, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 3;
+        cfg.formation_preset = FormationPreset::ColumnTrail;
+        cfg.warp_enabled = false;
+        for (int i = 0; i < 3; ++i) cfg.slots[i].crew_count = 1;
+        ConvoyBrain brain(adapter, diag, cfg);
+        ConvoyController ctrl(brain, cfg);
+        double now = 0.0;
+
+        const EntityRef vehs[3] = {{9801, 0x1}, {9802, 0x1}, {9803, 0x1}};
+        for (int i = 0; i < 3; ++i) {
+            adapter.exists[vehs[i].a] = true;
+            adapter.dead[vehs[i].a] = false;
+            adapter.driveable[vehs[i].a] = true;
+            adapter.locked[vehs[i].a] = false;
+            adapter.entity_pos[vehs[i].a] = {0.0f, -15.0f - static_cast<float>(i) * 10.0f, 0.0f};
+            adapter.nearby_vehicles = {vehs[i]};
+            int slot = -1;
+            CHECK(brain.adopt_closest_vehicle(now, &slot) == AdoptResult::Adopted && slot == i, "skip cap adopt");
+        }
+        for (int i = 0; i < 20; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        for (int i = 0; i < 10; ++i) {
+            const uint64_t id = 7500u + static_cast<uint64_t>(i);
+            adapter.mock_parked_spots.push_back(
+                ParkedSpotCandidate{{id, 0x2}, {10.0f + static_cast<float>(i) * 2.2f, 0.0f, 0.0f}, 0.0f});
+            adapter.exists[id] = true;
+            adapter.fail_delete_ambient_ids[id] = true;
+        }
+
+        const std::string res = ctrl.test_regroup_nearby();
+        CHECK(adapter.delete_ambient_attempts == 3, "kMaxSkippedDeletes caps delete attempts at 3");
+        CHECK(res == "Test regroup: replaced 0/3 (found 10, fallback 3, skipped 3).",
+              "skip cap reports exact counts");
+        for (int i = 0; i < 3; ++i) {
+            CHECK(distance_2d(adapter.entity_pos[vehs[i].a], {0.0f, 0.0f, 0.0f}) >= 8.0f,
+                  "fallback car clears >= 8.0 m player standoff after cap");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1368,6 +2818,12 @@ int main() {
     run_test("ui_controller_isolation", test_ui_controller_isolation);
     run_test("expandable_fleet_and_target_preview", test_expandable_fleet_and_target_preview);
     run_test("dismiss_hold_and_follow_distance", test_dismiss_hold_and_follow_distance);
+    run_test("dynamic_pack_ordering", test_dynamic_pack_ordering);
+    run_test("wasted_indestructible_and_racing_hysteresis", test_wasted_indestructible_and_racing_hysteresis);
+    run_test("protection_toggles_and_vehicle_catalog", test_protection_toggles_and_vehicle_catalog);
+    run_test("saved_fleets", test_saved_fleets);
+    run_test("wasted_grouped_respawn", test_wasted_grouped_respawn);
+    run_test("busted_and_fade_regroup", test_busted_and_fade_regroup);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);

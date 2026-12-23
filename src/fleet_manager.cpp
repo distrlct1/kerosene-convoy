@@ -1,6 +1,7 @@
 #include "fleet_manager.h"
 #include "convoy_math.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -104,8 +105,10 @@ void FleetManager::deploy_all(
         u.consecutive_faults = 0;
         u.stuck_attempts = 0;
         u.stuck_timer_s = 0.0;
+        u.last_auto_repair_s = -10.0;
         u.last_progress_pos = spawn_pos;
         u.is_holding_stay = false;
+        u.custom_name.clear();
         u.posted = false;
         u.catchup_vehicle_requested = false;
         u.pending_vehicle_spawn = true;
@@ -159,6 +162,7 @@ void FleetManager::cleanup_unit_entities(ConvoyUnit& u) {
     }
     u.vehicle_model = 0;
     u.vehicle_label.clear();
+    u.custom_name.clear();
     u.driver_label.clear();
     u.vehicle_adopted = false;
     u.veh_indestructible_applied = false;
@@ -167,6 +171,7 @@ void FleetManager::cleanup_unit_entities(ConvoyUnit& u) {
     u.crew_alive_count = 0;
     u.pending_vehicle_spawn = false;
     u.pending_crew_spawns = 0;
+    u.last_auto_repair_s = -10.0;
     driving_.reset_drive_tracking(u, last_now_s_);
 }
 
@@ -176,6 +181,9 @@ void FleetManager::dismiss_all(
     const TransitionFn& transition) {
 
     deployed_ = false;
+    batch_ = SavedSpawnBatch{};
+    batch_car_by_slot_.clear();
+    pending_part_restores_.clear();
     spawner_.bump_generation_and_cancel_all();
 
     for (auto& u : units) {
@@ -349,11 +357,13 @@ AdoptResult FleetManager::adopt_closest_vehicle(
     u.vehicle = target_veh;
     u.vehicle_model = target_model;
     u.vehicle_label = target_label;
+    u.custom_name.clear();
     u.driver_label = sc.ped_archetypes[0];
     u.vehicle_adopted = true;
     u.consecutive_faults = 0;
     u.stuck_attempts = 0;
     u.stuck_timer_s = 0.0;
+    u.last_auto_repair_s = -10.0;
     u.last_progress_pos = veh_pos;
     u.is_holding_stay = false;
     u.posted = false;
@@ -421,6 +431,11 @@ bool FleetManager::remove_driver(
     const EntityRef saved_veh = u.vehicle;
     const EntityRef saved_drv = u.crew[0];
     spawner_.cancel_slot(slot_index);
+    batch_car_by_slot_.erase(slot_index);
+    pending_part_restores_.erase(
+        std::remove_if(pending_part_restores_.begin(), pending_part_restores_.end(),
+                       [slot_index](const PendingPartRestore& pr) { return pr.slot_index == slot_index; }),
+        pending_part_restores_.end());
     driving_.stop_companion_chase(u, now_s);
     apply_unit_hygiene(u, false);
 
@@ -451,6 +466,7 @@ bool FleetManager::remove_driver(
     u.vehicle = EntityRef{};
     u.vehicle_model = 0;
     u.vehicle_label.clear();
+    u.custom_name.clear();
     u.driver_label.clear();
     u.vehicle_adopted = false;
     u.veh_indestructible_applied = false;
@@ -464,6 +480,7 @@ bool FleetManager::remove_driver(
     u.consecutive_faults = 0;
     u.stuck_attempts = 0;
     u.stuck_timer_s = 0.0;
+    u.last_auto_repair_s = -10.0;
     transition(u, UnitState::Unspawned, now_s);
     if (active_unit_count(units) == 0) {
         deployed_ = false;
@@ -494,6 +511,8 @@ void FleetManager::handle_spawn_result(
 
     if (res.kind == SpawnKind::Vehicle) {
         u.pending_vehicle_spawn = false;
+        auto batch_it = batch_car_by_slot_.find(res.slot_index);
+        const bool in_saved_batch = (batch_it != batch_car_by_slot_.end());
         if (res.succeeded) {
             u.vehicle = res.entity;
             u.vehicle_model = adapter_.get_entity_model(u.vehicle);
@@ -505,7 +524,33 @@ void FleetManager::handle_spawn_result(
             if (config_.hud_map_blips_enabled) {
                 u.blip_id = adapter_.add_entity_blip(u.vehicle, 0);
             }
+            if (in_saved_batch) {
+                u.custom_name = batch_it->second.custom_name;
+                ++batch_.spawned;
+                if (!batch_it->second.parts.empty()) {
+                    PendingPartRestore pr;
+                    pr.slot_index = res.slot_index;
+                    pr.vehicle = res.entity;
+                    pr.saved_parts = batch_it->second.parts;
+                    pr.wait_frames = 4;
+                    pending_part_restores_.push_back(std::move(pr));
+                }
+                batch_car_by_slot_.erase(batch_it);
+                ++batch_.resolved;
+                finalize_batch_if_done();
+            }
         } else {
+            if (in_saved_batch) {
+                if (res.limit_reached) batch_.hit_entity_limit = true;
+                batch_car_by_slot_.erase(batch_it);
+                ++batch_.resolved;
+                spawner_.cancel_slot(res.slot_index);
+                u.pending_crew_spawns = 0;
+                u.custom_name.clear();
+                transition(u, UnitState::Unspawned, now_s);
+                finalize_batch_if_done();
+                return;
+            }
             ++u.consecutive_faults;
         }
     } else {
@@ -572,7 +617,7 @@ void FleetManager::handle_spawn_result(
 void FleetManager::apply_unit_hygiene(ConvoyUnit& u, bool enable) {
     if (u.vehicle.valid()) {
         if (enable) {
-            if (config_.veh_indestructible || u.veh_indestructible_applied) {
+            if (config_.veh_indestructible != u.veh_indestructible_applied) {
                 adapter_.set_vehicle_indestructible(u.vehicle, config_.veh_indestructible);
                 u.veh_indestructible_applied = config_.veh_indestructible;
             }
@@ -626,6 +671,397 @@ void FleetManager::sync_live_config(std::vector<ConvoyUnit>& units) {
             u.blip_id = 0;
         }
     }
+}
+
+void FleetManager::finalize_batch_if_done() {
+    if (!batch_.active || batch_.resolved < batch_.requested) return;
+    char msg[128] = {};
+    if (batch_.spawned < batch_.requested) {
+        const char* reason = batch_.hit_entity_limit ? "entity limit reached"
+                           : (batch_.hit_slot_cap ? "slot cap reached" : "spawn failed");
+        std::snprintf(msg, sizeof(msg), "Spawned %d/%d cars (%s).",
+                      batch_.spawned, batch_.requested, reason);
+    } else {
+        std::snprintf(msg, sizeof(msg), "Spawned %d/%d cars.", batch_.spawned, batch_.requested);
+    }
+    diag_.log(LogLevel::Info, last_now_s_, msg);
+    notify_user(msg);
+    batch_ = SavedSpawnBatch{};
+}
+
+bool FleetManager::capture_active_fleet(
+    const std::vector<ConvoyUnit>& units,
+    std::vector<SavedCarRecord>& out_cars) const {
+
+    out_cars.clear();
+    for (const auto& u : units) {
+        if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
+            continue;
+        }
+        if (!u.vehicle.valid() || !adapter_.entity_exists(u.vehicle)) continue;
+
+        SavedCarRecord rec;
+        rec.model_key = (u.vehicle_model != 0) ? u.vehicle_model : adapter_.get_entity_model(u.vehicle);
+        if (rec.model_key == 0) continue;
+        rec.vehicle_label = u.vehicle_label.empty()
+            ? adapter_.get_vehicle_display_name(u.vehicle, rec.model_key)
+            : u.vehicle_label;
+        rec.custom_name = u.custom_name;
+        bool truncated = false;
+        adapter_.get_vehicle_parts(u.vehicle, rec.parts, truncated);
+        out_cars.push_back(std::move(rec));
+    }
+    return !out_cars.empty();
+}
+
+void FleetManager::spawn_saved_fleet(
+    std::vector<ConvoyUnit>& units,
+    const SavedFleetSlot& slot,
+    bool replace_existing,
+    double now_s,
+    const TransitionFn& transition,
+    const std::function<int(int)>& expand_slots_fn) {
+
+    const double t = (now_s > last_now_s_) ? now_s : last_now_s_;
+    last_now_s_ = t;
+    if (slot.empty()) {
+        notify_user("Saved fleet slot is empty.");
+        return;
+    }
+
+    const PlayerSnapshot player = adapter_.query_player();
+    if (!player.valid) {
+        diag_.log_rate_limited("saved_spawn_no_player", LogLevel::Warning, t, "Cannot spawn saved fleet: no player ped yet.");
+        notify_user("Wait until your character is loaded.");
+        return;
+    }
+
+    if (replace_existing) {
+        spawner_.bump_generation_and_cancel_all();
+        batch_ = SavedSpawnBatch{};
+        batch_car_by_slot_.clear();
+        pending_part_restores_.clear();
+        for (int i = 0; i < static_cast<int>(units.size()); ++i) {
+            ConvoyUnit& u = units[static_cast<size_t>(i)];
+            if (!u.vehicle.valid() && !u.crew[0].valid() && u.pending_crew_spawns == 0) continue;
+            if (u.vehicle_adopted) {
+                remove_driver(units, i, t, transition);
+            } else {
+                transition(u, UnitState::Dismissed, t);
+                cleanup_unit_entities(u);
+                transition(u, UnitState::Unspawned, t);
+            }
+        }
+        driving_.clear_pack_order();
+    }
+
+    auto count_free = [&]() -> int {
+        int free_n = 0;
+        for (const auto& u : units) {
+            if (!u.vehicle.valid() &&
+                (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted)) {
+                ++free_n;
+            }
+        }
+        return free_n;
+    };
+
+    const int needed = static_cast<int>(slot.cars.size());
+    const int free_before = count_free();
+    if (free_before < needed && expand_slots_fn) {
+        expand_slots_fn(needed - free_before);
+    }
+
+    const int cap = static_cast<int>(units.size());
+    if (static_cast<int>(config_.slots.size()) < cap) {
+        config_.slots.resize(static_cast<size_t>(cap));
+    }
+
+    std::vector<Vec3> occupied_positions;
+    occupied_positions.reserve(units.size() + slot.cars.size());
+    for (const auto& u : units) {
+        if (u.vehicle.valid() && adapter_.entity_exists(u.vehicle)) {
+            occupied_positions.push_back(adapter_.get_entity_coords(u.vehicle));
+        }
+    }
+
+    deployed_ = true;
+    batch_ = SavedSpawnBatch{};
+    batch_.active = true;
+    batch_.requested = needed;
+    batch_car_by_slot_.clear();
+
+    const float spacing = std::max(6.0f, config_.spawn_distance_m);
+    const int base_index = static_cast<int>(occupied_positions.size());
+    int queued_idx = 0;
+
+    for (const SavedCarRecord& car : slot.cars) {
+        int slot_idx = -1;
+        for (int i = 0; i < cap; ++i) {
+            const ConvoyUnit& u = units[static_cast<size_t>(i)];
+            if (!u.vehicle.valid() &&
+                (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted)) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx < 0) {
+            batch_.hit_slot_cap = true;
+            ++batch_.resolved;
+            continue;
+        }
+
+        Vec3 spawn_pos = local_to_world_rad(
+            player.position, player.heading_rad,
+            Vec3{0.0f, -spacing * static_cast<float>(base_index + queued_idx + 1), 0.0f});
+        float spawn_heading = player.heading_rad;
+        for (int tries = 0; tries < 8; ++tries) {
+            bool overlaps = false;
+            for (const Vec3& op : occupied_positions) {
+                if (distance_2d(spawn_pos, op) < 6.0f) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (!overlaps) break;
+            spawn_pos = local_to_world_rad(
+                player.position, player.heading_rad,
+                Vec3{0.0f, -spacing * static_cast<float>(base_index + queued_idx + tries + 2), 0.0f});
+        }
+        adapter_.find_safe_ground_near(spawn_pos, 40.0f, spawn_pos, spawn_heading);
+        occupied_positions.push_back(spawn_pos);
+
+        ConvoyUnit& u = units[static_cast<size_t>(slot_idx)];
+        SlotConfig& sc = config_.slots[static_cast<size_t>(slot_idx)];
+        sc.enabled = true;
+        if (config_.escort_vehicle_count < slot_idx + 1) {
+            config_.escort_vehicle_count = slot_idx + 1;
+        }
+
+        u.consecutive_faults = 0;
+        u.stuck_attempts = 0;
+        u.stuck_timer_s = 0.0;
+        u.last_auto_repair_s = -10.0;
+        u.last_progress_pos = spawn_pos;
+        u.is_holding_stay = false;
+        u.posted = false;
+        u.catchup_vehicle_requested = false;
+        u.vehicle_adopted = false;
+        u.vehicle_label = car.vehicle_label;
+        u.custom_name = car.custom_name;
+        u.pending_vehicle_spawn = true;
+        u.pending_crew_spawns = 1;
+
+        spawner_.enqueue(slot_idx, -1, SpawnKind::Vehicle, car.model_key, spawn_pos, spawn_heading, t);
+        const ModelKey pkey = resolve_slot_ped_key(slot_idx, 0);
+        const Vec3 ped_pos{spawn_pos.x + 1.5f, spawn_pos.y, spawn_pos.z};
+        spawner_.enqueue(slot_idx, 0, SpawnKind::Ped, pkey, ped_pos, spawn_heading, t);
+
+        batch_car_by_slot_[slot_idx] = car;
+        transition(u, UnitState::Spawning, t);
+        ++queued_idx;
+    }
+
+    finalize_batch_if_done();
+}
+
+void FleetManager::tick_part_restores() {
+    for (size_t i = 0; i < pending_part_restores_.size(); ) {
+        PendingPartRestore& pr = pending_part_restores_[i];
+        if (!pr.vehicle.valid() || !adapter_.entity_exists(pr.vehicle)) {
+            pending_part_restores_.erase(pending_part_restores_.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+        if (pr.wait_frames > 0) {
+            --pr.wait_frames;
+            ++i;
+            continue;
+        }
+
+        std::vector<uint32_t> current;
+        bool truncated = false;
+        if (!adapter_.get_vehicle_parts(pr.vehicle, current, truncated)) {
+            pending_part_restores_.erase(pending_part_restores_.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+        pr.truncated = pr.truncated || truncated;
+
+        if (!pr.applied) {
+            // Remove extras first, then add missing parts; do not touch matching parts.
+            for (uint32_t cur_id : current) {
+                if (std::find(pr.saved_parts.begin(), pr.saved_parts.end(), cur_id) == pr.saved_parts.end()) {
+                    if (adapter_.remove_vehicle_part(pr.vehicle, cur_id)) {
+                        ++pr.removed;
+                    }
+                }
+            }
+            for (uint32_t saved_id : pr.saved_parts) {
+                if (std::find(current.begin(), current.end(), saved_id) == current.end()) {
+                    if (adapter_.add_vehicle_part(pr.vehicle, saved_id)) {
+                        ++pr.added;
+                    }
+                }
+            }
+            pr.applied = true;
+            pr.wait_frames = 1;
+            ++i;
+            continue;
+        }
+
+        int matched = 0;
+        for (uint32_t saved_id : pr.saved_parts) {
+            if (std::find(current.begin(), current.end(), saved_id) != current.end()) {
+                ++matched;
+            }
+        }
+        char msg[128] = {};
+        std::snprintf(msg, sizeof(msg),
+            "Part restore slot %d: saved=%zu removed=%d added=%d matched=%d truncated=%d",
+            pr.slot_index + 1, pr.saved_parts.size(), pr.removed, pr.added, matched, pr.truncated ? 1 : 0);
+        diag_.log(LogLevel::Info, last_now_s_, msg);
+        pending_part_restores_.erase(pending_part_restores_.begin() + static_cast<ptrdiff_t>(i));
+    }
+}
+
+FleetManager::RegroupResult FleetManager::regroup_surviving_units_near(
+    std::vector<ConvoyUnit>& units,
+    const Vec3& anchor_hint,
+    float fallback_heading_rad,
+    float spacing_m) {
+
+    constexpr float kMinPlayerStandoffM = 8.0f;
+    constexpr float kStandoffNudgeM     = 4.0f;
+    constexpr int   kMaxStandoffNudges  = 6;
+    constexpr float kClusterRadiusM     = 25.0f;
+    constexpr float kMinSpotSpacingM    = 2.0f;
+    constexpr float kFallbackClearanceM = 6.0f;
+    constexpr int   kMaxSkippedDeletes  = 3;
+
+    RegroupResult res{};
+
+    // Exclude active fleet vehicles when scanning ambient parked spots.
+    std::vector<EntityRef> exclude;
+    exclude.reserve(units.size());
+    for (const auto& u : units) {
+        if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
+            continue;
+        }
+        if (u.vehicle.valid()) exclude.push_back(u.vehicle);
+    }
+
+    auto candidates = adapter_.find_parked_ambient_vehicles(anchor_hint, kMinPlayerStandoffM, 60.0f, exclude);
+    res.found_count = static_cast<int>(candidates.size());
+
+    // Cluster selected spots within 25 m of the candidate closest to the player.
+    std::vector<ParkedSpotCandidate> clustered_spots;
+    if (!candidates.empty()) {
+        size_t seed_idx = 0;
+        float best_seed_d = distance_2d(candidates[0].position, anchor_hint);
+        for (size_t i = 1; i < candidates.size(); ++i) {
+            const float d = distance_2d(candidates[i].position, anchor_hint);
+            if (d < best_seed_d) {
+                best_seed_d = d;
+                seed_idx = i;
+            }
+        }
+        const Vec3 seed_pos = candidates[seed_idx].position;
+        std::vector<ParkedSpotCandidate> nearby;
+        nearby.reserve(candidates.size());
+        for (const auto& c : candidates) {
+            if (distance_2d(c.position, seed_pos) <= kClusterRadiusM &&
+                std::fabs(c.position.z - seed_pos.z) <= kMaxSameLevelDeltaZM) {
+                nearby.push_back(c);
+            }
+        }
+        std::sort(nearby.begin(), nearby.end(), [&](const ParkedSpotCandidate& a, const ParkedSpotCandidate& b) {
+            return distance_2d(a.position, seed_pos) < distance_2d(b.position, seed_pos);
+        });
+        for (const auto& c : nearby) {
+            bool too_close = false;
+            for (const auto& s : clustered_spots) {
+                if (distance_2d(c.position, s.position) < kMinSpotSpacingM) {
+                    too_close = true;
+                    break;
+                }
+            }
+            if (!too_close) clustered_spots.push_back(c);
+        }
+    }
+
+    Vec3 anchor_pos = anchor_hint;
+    float anchor_heading_rad = fallback_heading_rad;
+    adapter_.find_safe_ground_near(anchor_hint, 60.0f, anchor_pos, anchor_heading_rad);
+
+    size_t spot_cursor = 0;
+    std::vector<Vec3> placed_positions;
+    float cursor_back_m = 0.0f;
+
+    auto too_close_to_placed = [&](const Vec3& pos) -> bool {
+        for (const auto& p : placed_positions) {
+            if (distance_2d(pos, p) < kFallbackClearanceM) return true;
+        }
+        return false;
+    };
+
+    for (auto& u : units) {
+        if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
+            continue;
+        }
+        ++res.total_active_count;
+        if (!u.vehicle.valid() || !adapter_.entity_exists(u.vehicle) ||
+            adapter_.entity_is_dead(u.vehicle) || !adapter_.is_vehicle_driveable(u.vehicle)) {
+            continue;
+        }
+
+        // First try replacing an ambient parked car in the clustered lot.
+        bool placed = false;
+        while (spot_cursor < clustered_spots.size() && res.skipped_delete_count < kMaxSkippedDeletes) {
+            const ParkedSpotCandidate spot = clustered_spots[spot_cursor++];
+            if (!adapter_.delete_ambient_vehicle(spot.vehicle)) {
+                ++res.skipped_delete_count;
+                continue;
+            }
+            adapter_.set_entity_coords_heading(u.vehicle, spot.position, spot.heading_rad);
+            adapter_.set_entity_velocity_zero(u.vehicle);
+            adapter_.set_vehicle_on_ground(u.vehicle);
+            placed_positions.push_back(spot.position);
+            ++res.replaced_count;
+            ++res.moved_count;
+            placed = true;
+            break;
+        }
+        if (placed) continue;
+
+        // Fall back to road-heading lineup, clearing player standoff and already-placed cars.
+        Vec3 candidate = local_to_world_rad(anchor_pos, anchor_heading_rad, Vec3{0.0f, -cursor_back_m, 0.0f});
+        int nudges = 0;
+        while (nudges < kMaxStandoffNudges &&
+               (distance_2d(candidate, anchor_hint) < kMinPlayerStandoffM || too_close_to_placed(candidate))) {
+            cursor_back_m += kStandoffNudgeM;
+            candidate = local_to_world_rad(anchor_pos, anchor_heading_rad, Vec3{0.0f, -cursor_back_m, 0.0f});
+            ++nudges;
+        }
+        float gz = candidate.z;
+        if (adapter_.get_ground_z_at(candidate, gz)) {
+            candidate.z = gz + 0.5f;
+        }
+
+        // Teleport in-place to preserve driver, crew, fitted parts, hygiene, and custom_name.
+        adapter_.set_entity_coords_heading(u.vehicle, candidate, anchor_heading_rad);
+        adapter_.set_entity_velocity_zero(u.vehicle);
+        adapter_.set_vehicle_on_ground(u.vehicle);
+        placed_positions.push_back(candidate);
+        cursor_back_m += spacing_m;
+        ++res.fallback_count;
+        ++res.moved_count;
+    }
+
+    char log_msg[128] = {};
+    std::snprintf(log_msg, sizeof(log_msg),
+        "Regroup: active=%d found=%d replaced=%d fallback=%d skipped_delete=%d",
+        res.total_active_count, res.found_count, res.replaced_count, res.fallback_count, res.skipped_delete_count);
+    diag_.log(LogLevel::Info, last_now_s_, log_msg);
+    return res;
 }
 
 int FleetManager::active_unit_count(const std::vector<ConvoyUnit>& units) const noexcept {

@@ -62,7 +62,9 @@ Write all code comments, `/docs/` edits, and handoffs in Simplified Technical En
 - Use `;` instead of `&&` in Windows PowerShell 5.1 commands.
 - Call `api->spawn_vehicle` and `api->spawn_ped` only inside `post_job` worker fibers.
 
-## Mandatory Post-Update Sync (After EVERY Code or Config Change)
+## Doc-Sync Gate (Mandatory After Every Code or Config Change)
+- Rule: No code or config task is complete until `/docs/architecture.md`, `/docs/progress.md`, and `/docs/activeContext.md` are checked and updated.
+- Proof required: Every final report MUST include `git diff --stat docs/`. If no doc changed, print `DOCS UNCHANGED: <exact 1-line reason>`.
 1. Update `/docs/architecture.md` if you add, delete, move, or repurpose any file, module, interface, or data flow. Keep the "What Does What" table accurate.
 2. Update `/docs/progress.md` with concise bullet changes (no narrative logs).
 3. Update `/docs/techContext.md` only if dependencies, commands, env var names, or external limits changed.

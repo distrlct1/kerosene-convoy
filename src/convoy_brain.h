@@ -8,6 +8,7 @@
 #include "driving_trace.h"
 #include "fleet_manager.h"
 #include "native_adapter.h"
+#include "saved_fleet_store.h"
 #include "spawn_manager.h"
 
 #include <cstdint>
@@ -26,12 +27,16 @@ public:
     void dismiss_all(double now_s);
     void reset_all(double now_s);
     void emergency_regroup(double now_s);
+    std::string trigger_regroup_now();
+    void notify_user(const char* msg) const { fleet_.notify_user(msg); }
     int fleet_capacity() const noexcept { return static_cast<int>(units_.size()); }
     int expand_fleet_slots(int add_count = kFleetExpandStep);
     TargetVehicleView inspect_target_vehicle(bool include_world_pos = false) const;
     AdoptResult adopt_closest_vehicle(double now_s, int* out_slot_index = nullptr, std::string* out_vehicle_label = nullptr);
     DriverStatus get_driver_status(int slot_index) const;
     bool remove_driver(int slot_index, double now_s);
+    bool capture_active_fleet(std::vector<SavedCarRecord>& out_cars) const;
+    void spawn_saved_fleet(const SavedFleetSlot& slot, bool replace_existing, double now_s);
     void set_fleet_hold(bool hold);
     void apply_follow_distance();
     bool is_fleet_holding() const noexcept { return fleet_holding_; }
@@ -68,12 +73,18 @@ public:
     bool is_deployed() const noexcept { return fleet_.is_deployed(); }
     int active_unit_count() const noexcept;
     int active_guard_count() const noexcept;
+    const std::vector<int>& pack_order() const noexcept { return driving_.pack_order(); }
+    double last_pack_swap_s() const noexcept { return driving_.last_pack_swap_s(); }
 
     uint64_t spawn_canceled_cleanups() const noexcept { return spawner_.canceled_cleanup_count(); }
 
 private:
     void tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double dt_s, double now_s);
     void transition(ConvoyUnit& u, UnitState next, double now_s);
+    bool execute_grouped_regroup(
+        const PlayerSnapshot& player,
+        double now_s,
+        FleetManager::RegroupResult* out_result = nullptr);
 
     INativeAdapter& adapter_;
     Diagnostics& diag_;
@@ -86,6 +97,16 @@ private:
     std::vector<ConvoyUnit> units_;
     int rr_cursor_ = 0;
     bool fleet_holding_ = false;
+    bool player_down_stopped_ = false;
+    bool player_down_had_active_units_ = false;
+    bool respawn_parked_hold_ = false;
+    bool fade_stopped_ = false;
+    bool has_last_valid_player_pos_ = false;
+    Vec3 last_valid_player_pos_{};
+    bool has_pre_fade_pos_ = false;
+    Vec3 pre_fade_pos_{};
+    double post_fade_settle_after_s_ = 0.0;
+    bool pending_fade_regroup_check_ = false;
     double last_now_s_ = 0.0;
     double stabilized_after_s_ = 0.0;
     double last_save_or_load_s_ = -100.0;

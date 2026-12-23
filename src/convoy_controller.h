@@ -3,12 +3,14 @@
 #include "convoy_types.h"
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace convoy {
 
 class ConvoyBrain;
+class SavedFleetStore;
 
 struct FleetSlotView {
     int slot_index = 0;
@@ -46,6 +48,16 @@ struct AdoptActionResult {
     std::string vehicle_label;
 };
 
+struct SavedFleetSlotView {
+    int slot_index = 0;
+    std::string slot_name;
+    int car_count = 0;
+    bool empty = true;
+    std::string preview;
+    std::vector<std::string> car_display_labels;
+    std::vector<std::string> car_custom_names;
+};
+
 // Strict UI-to-domain facade.
 // Exposes handle-free read-only snapshots, high-level actions, and config setters.
 class ConvoyController {
@@ -53,6 +65,7 @@ public:
     using HudVisibilityFn = std::function<void()>;
 
     ConvoyController(ConvoyBrain& brain, ConvoyConfig& config);
+    ~ConvoyController();
 
     void set_data_dir(const std::string& data_dir);
     void set_hud_visibility_callback(HudVisibilityFn fn);
@@ -71,6 +84,7 @@ public:
     void deploy();
     bool dismiss_and_reset();
     void emergency_regroup();
+    std::string test_regroup_nearby();
     int expand_fleet_slots(int add_count = kFleetExpandStep);
     AdoptActionResult adopt_closest_vehicle();
     bool remove_driver(int slot_index);
@@ -87,6 +101,18 @@ public:
     void order_post_at_player();
     void order_takedown_aimed();
     bool save_active_preset();
+
+    // Saved Fleets (10 fixed slots, handle-free views)
+    static constexpr int kSavedFleetSlots = 10;
+    SavedFleetSlotView saved_fleet_slot_view(int slot_index) const;
+    int last_used_saved_fleet_slot() const noexcept;
+    std::string save_current_fleet();
+    std::string save_current_fleet_to_slot(int slot_index, const std::string& optional_name = "");
+    std::string spawn_saved_fleet_replace(int slot_index);
+    std::string spawn_saved_fleet_merge(int slot_index);
+    bool rename_saved_fleet(int slot_index, const std::string& name);
+    bool rename_saved_car(int slot_index, int car_index, const std::string& name);
+    std::string delete_saved_fleet(int slot_index);
 
     // Config setters
     void set_escort_vehicle_count(int count);
@@ -128,6 +154,7 @@ public:
 private:
     ConvoyBrain& brain_;
     ConvoyConfig& config_;
+    std::unique_ptr<SavedFleetStore> saved_fleets_;
     std::string data_dir_;
     HudVisibilityFn hud_visibility_cb_;
 };

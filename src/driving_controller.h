@@ -18,6 +18,13 @@ public:
     DrivingController(INativeAdapter& adapter, ConvoyConfig& config, DrivingCallRecorder& trace);
 
     void reset_drive_tracking(ConvoyUnit& u, double now_s) noexcept;
+    void clear_pack_order() noexcept;
+    void update_pack_order(
+        const PlayerSnapshot& player,
+        const std::vector<ConvoyUnit>& units,
+        double now_s);
+    const std::vector<int>& pack_order() const noexcept { return pack_order_; }
+    double last_pack_swap_s() const noexcept { return last_pack_swap_s_; }
     uint32_t resolve_driving_style() const noexcept;
     int resolve_escort_mode(int slot_index) const noexcept;
     EntityRef resolve_escort_target(
@@ -74,6 +81,8 @@ private:
     INativeAdapter& adapter_;
     ConvoyConfig& config_;
     DrivingCallRecorder& trace_;
+    std::vector<int> pack_order_;
+    double last_pack_swap_s_ = -10.0;
 };
 
 } // namespace convoy

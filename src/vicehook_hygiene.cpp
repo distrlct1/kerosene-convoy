@@ -69,15 +69,19 @@ void ViceHookHygiene::set_vehicle_indestructible(const EntityRef& veh, bool on) 
     ENTITY::SET_ENTITY_INVINCIBLE(to_vh(veh), on ? TRUE : FALSE);
     VEHICLE::SET_VEHICLE_STRONG(to_vh(veh), on ? TRUE : FALSE);
     VEHICLE::SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED(to_vh(veh), on ? FALSE : TRUE);
-    if (on) track_vehicle(veh);
+    if (on) {
+        VEHICLE::SET_VEHICLE_FIXED(to_vh(veh));
+        track_vehicle(veh);
+    }
 }
 
 void ViceHookHygiene::auto_repair_if_damaged(const EntityRef& veh) {
     if (!veh.valid()) return;
-    // Kerosene 0.14.2-alpha #256 lesson: repair ONLY when real damage exists.
+    // Repair only when engine, body, or petrol tank health drops below full.
     const float eng = VEHICLE::GET_VEHICLE_ENGINE_HEALTH(to_vh(veh));
     const float body = VEHICLE::GET_VEHICLE_BODY_HEALTH(to_vh(veh));
-    if (eng < 995.0f || body < 995.0f) {
+    const float petrol = VEHICLE::GET_VEHICLE_PETROL_TANK_HEALTH(to_vh(veh));
+    if (eng < 999.0f || body < 999.0f || petrol < 999.0f) {
         VEHICLE::SET_VEHICLE_FIXED(to_vh(veh));
     }
 }

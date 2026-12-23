@@ -32,6 +32,7 @@ cl /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /W3 /Brepro /D_CRT_SECURE_NO_WARNINGS
     src\driving_trace.cpp ^
     src\file_io.cpp ^
     src\preset_store.cpp ^
+    src\saved_fleet_store.cpp ^
     src\catalog_loader.cpp ^
     src\spawn_manager.cpp ^
     src\driving_controller.cpp ^
@@ -40,6 +41,7 @@ cl /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /W3 /Brepro /D_CRT_SECURE_NO_WARNINGS
     src\convoy_brain.cpp ^
     src\ui_strings.cpp ^
     src\convoy_controller.cpp ^
+    src\vehicle_catalog.cpp ^
     /Fe:build\selftest.exe
 if errorlevel 1 exit /b 1
 
@@ -53,6 +55,7 @@ cl /nologo /std:c++17 /O2 /EHsc /MT /LD /utf-8 /W3 /Brepro /D_CRT_SECURE_NO_WARN
     src\driving_trace.cpp ^
     src\file_io.cpp ^
     src\preset_store.cpp ^
+    src\saved_fleet_store.cpp ^
     src\catalog_loader.cpp ^
     src\spawn_manager.cpp ^
     src\driving_controller.cpp ^

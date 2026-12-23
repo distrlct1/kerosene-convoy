@@ -102,6 +102,7 @@ void SpawnManager::tick(INativeAdapter& adapter, double now_s, const CompletionC
         res.crew_index = req.crew_index;
         res.kind = req.kind;
         res.canceled = stale;
+        res.limit_reached = (!stale && st == SpawnPollStatus::LimitReached);
         res.succeeded = (!stale && st == SpawnPollStatus::Ready && made.valid());
         res.entity = res.succeeded ? made : EntityRef{};
 

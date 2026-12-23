@@ -26,6 +26,7 @@ struct ConvoyUnit {
     EntityRef vehicle;
     ModelKey vehicle_model = 0;
     std::string vehicle_label;
+    std::string custom_name;
     std::string driver_label;
     bool vehicle_adopted = false;
     bool veh_indestructible_applied = false;
@@ -47,6 +48,7 @@ struct ConvoyUnit {
     int consecutive_faults = 0;
     double next_respawn_at_s = 0.0;
     double last_task_refresh_s = -10.0;
+    double last_auto_repair_s = -10.0;
     ActiveDriveKind active_drive_kind = ActiveDriveKind::None;
     EntityRef active_drive_target;
     uint32_t active_drive_style = 0;

@@ -126,6 +126,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     load_addon_data(*g_rt);
 
     g_rt->adapter    = std::make_unique<convoy::ViceHookNativeAdapter>(api, g_rt->diag);
+    g_rt->adapter->configure_vehicle_catalog(g_rt->data_dir);
     g_rt->brain      = std::make_unique<convoy::ConvoyBrain>(*g_rt->adapter, g_rt->diag, g_rt->config);
     const std::string trace_path = g_rt->data_dir.empty() ? "convoy_trace.log" : (g_rt->data_dir + "convoy_trace.log");
     g_rt->brain->configure_trace(trace_path, g_rt->config.trace_driving_calls);
