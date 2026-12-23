@@ -1,13 +1,11 @@
-# Automated ViceHook trace capture and parser for GTA VI pursuit and drive-by native calls.
+# Manual ViceHook trace capture, stop helper, and parser for GTA VI pursuit, combat, and drive-by calls.
 # Uses ViceConsole.run (does not require ViceHook.ini or \\.\pipe\ViceHook).
 # Never calls or traces GET_CURRENT_TARGET_FOR_PED (known fault source).
 param(
-    [ValidateSet("ArmAndCapture", "Parse")]
-    [string]$Mode = "ArmAndCapture",
+    [ValidateSet("Manual", "Parse", "Stop")]
+    [string]$Mode = "Manual",
     [string]$TracePath = "",
-    [string]$ViceHookDir = "",
-    [int]$PostTriggerSeconds = 25,
-    [int]$TimeoutSeconds = 180
+    [string]$ViceHookDir = ""
 )
 $ErrorActionPreference = "Stop"
 
@@ -31,11 +29,15 @@ $ConsoleLog = if ($ViceHookDir) { Join-Path $ViceHookDir "ViceConsole.log" } els
 $HookLog    = if ($ViceHookDir) { Join-Path $ViceHookDir "ViceHook.log" } else { "" }
 $OutSlice   = if ($ViceHookDir) { Join-Path $ViceHookDir "trace_pursuit_driveby.log" } else { "" }
 
-# 17 filter tokens covering 34 natives in natives.h (well under ViceHook's 1,000-native cap).
+# 19 filter tokens covering 39 natives in natives.h (well under ViceHook's 1,000-native cap).
 # Uses exact SET_TASK_VEHICLE_CHASE_BEHAVIOR_FLAG instead of SET_TASK_VEHICLE_CHASE_* because
 # SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE is unbound in ViceHook 0.27.0 and triggers a skip warning.
+# Omits TASK_CAR* because in natives.h it only matches TASK_CARRIABLE.
 # Excludes high-frequency pollers IS_LAW_INCIDENT_ACTIVE and IS_INCIDENT_VALID.
+# Never includes GET_CURRENT_TARGET_FOR_PED (known fault source).
 $FilterTokens = @(
+    "TASK_COMBAT*",
+    "TASK_SHOOT*",
     "TASK_DRIVE_BY",
     "TASK_VEHICLE_*",
     "SET_TASK_VEHICLE_CHASE_BEHAVIOR_FLAG",
@@ -83,7 +85,7 @@ function Invoke-ParseTrace {
     }
 
     $lines = @(Get-Content -Path $Path -ErrorAction SilentlyContinue)
-    $callRegex = '^\[[^\]]+\]\s+thread\s+(\d+)\s+([A-Za-z0-9_]+)\((.*)\)$'
+    $callRegex = '^\[[^\]]+\]\s+thread\s+(\d+)\s+([A-Za-z0-9_]+)\(([^)]*)\)(?:\s*->\s*(.*))?$'
     $countRegex = '^\[\d{2}:\d{2}:\d{2}\.\d+\]\s+(\d+)\s+[\d\.]+/s\s+([A-Za-z0-9_]+)\s*$'
 
     $byThreadNative = @{}
@@ -97,10 +99,11 @@ function Invoke-ParseTrace {
         "TASK_DRIVE_BY" = New-Object System.Collections.Generic.List[string]
         "TASK_VEHICLE_CHASE" = New-Object System.Collections.Generic.List[string]
         "SET_TASK_VEHICLE_CHASE_BEHAVIOR_FLAG" = New-Object System.Collections.Generic.List[string]
+        "TASK_COMBAT_SHOOT" = New-Object System.Collections.Generic.List[string]
         "RELATIONSHIP" = New-Object System.Collections.Generic.List[string]
     }
 
-    $targetCountPattern = '^(TASK_DRIVE_BY|TASK_VEHICLE_|SET_TASK_VEHICLE_CHASE_|.*RELATIONSHIP.*|REGISTER_TARGET|.*LAW_DISPATCH.*|.*_LAW_.*)$'
+    $targetCountPattern = '^(TASK_DRIVE_BY|TASK_COMBAT|TASK_SHOOT|TASK_VEHICLE_|SET_TASK_VEHICLE_CHASE_|.*RELATIONSHIP.*|REGISTER_TARGET|.*LAW_DISPATCH.*|.*_LAW_.*)$'
 
     foreach ($line in $lines) {
         if ($line -match $callRegex) {
@@ -138,6 +141,8 @@ function Invoke-ParseTrace {
                 $flag = if ($parts.Count -ge 2) { $parts[1] } else { "<missing>" }
                 $val  = if ($parts.Count -ge 3) { $parts[2] } else { "<missing>" }
                 $highlights["SET_TASK_VEHICLE_CHASE_BEHAVIOR_FLAG"].Add("thread $threadId flag=$flag val=$val | ($rawArgs)")
+            } elseif ($nativeName -match '^(TASK_COMBAT|TASK_SHOOT)') {
+                $highlights["TASK_COMBAT_SHOOT"].Add("thread $threadId $nativeName($rawArgs)")
             } elseif ($nativeName -match 'RELATIONSHIP') {
                 $highlights["RELATIONSHIP"].Add("thread $threadId $nativeName($rawArgs)")
             }
@@ -181,7 +186,7 @@ function Invoke-ParseTrace {
 
     Write-Host ""
     Write-Host "--- Highlights ---"
-    foreach ($hKey in @("TASK_DRIVE_BY", "TASK_VEHICLE_CHASE", "SET_TASK_VEHICLE_CHASE_BEHAVIOR_FLAG", "RELATIONSHIP")) {
+    foreach ($hKey in @("TASK_DRIVE_BY", "TASK_VEHICLE_CHASE", "SET_TASK_VEHICLE_CHASE_BEHAVIOR_FLAG", "TASK_COMBAT_SHOOT", "RELATIONSHIP")) {
         $items = $highlights[$hKey]
         Write-Host "  $hKey ($($items.Count) calls):"
         $show = $items | Select-Object -First 5
@@ -205,13 +210,29 @@ if ($Mode -eq "Parse") {
     exit 0
 }
 
-# --- ArmAndCapture mode ---
 if (-not $ViceHookDir -or -not (Test-Path $ViceHookDir)) {
     Write-Host "[ERROR] Could not find folder containing ViceHook.dll."
     Write-Host "Pass -ViceHookDir ""C:\path\to\VODKA\mods""."
     exit 1
 }
 
+if ($Mode -eq "Stop") {
+    $startConsoleLine = Get-LineCount -Path $ConsoleLog
+    Set-Content -Path $RunFile -Value @("untrace") -Encoding ASCII
+    Start-Sleep -Milliseconds 800
+    if (Test-Path $ConsoleLog) {
+        $cLines = @(Get-Content -Path $ConsoleLog -ErrorAction SilentlyContinue)
+        if ($cLines.Count -gt $startConsoleLine) {
+            $newC = @($cLines[$startConsoleLine..($cLines.Count - 1)])
+            $confirm = $newC | Where-Object { $_ -match 'stopped tracing|nothing is traced' } | Select-Object -Last 1
+            if ($confirm) { Write-Host "[OK] $confirm"; exit 0 }
+        }
+    }
+    Write-Host "[OK] Sent untrace to $RunFile"
+    exit 0
+}
+
+# --- Manual mode (default) ---
 $startTraceLine   = Get-LineCount -Path $TraceLog
 $startConsoleLine = Get-LineCount -Path $ConsoleLog
 $startHookLine    = Get-LineCount -Path $HookLog
@@ -220,12 +241,10 @@ Write-Host "[INFO] Filter tokens: $($FilterTokens.Count)"
 Write-Host "[INFO] Snapshots: ViceTrace=$startTraceLine, ViceConsole=$startConsoleLine, ViceHook=$startHookLine"
 
 $aborted = $false
-$triggered = $false
-$triggerRegex = 'thread\s+\d+\s+(TASK_DRIVE_BY|TASK_VEHICLE_CHASE|SET_TASK_VEHICLE_CHASE_)'
 
 try {
     Set-Content -Path $RunFile -Value @(
-        "# Pursuit & Drive-By Capture",
+        "# Pursuit & Drive-By Capture (Manual)",
         "untrace",
         "wait 500",
         $TraceCmd
@@ -249,66 +268,63 @@ try {
         }
     }
 
-    Write-Host "[ARMED] Waiting up to ${TimeoutSeconds}s for TASK_DRIVE_BY, TASK_VEHICLE_CHASE, or SET_TASK_VEHICLE_CHASE_*..."
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $postSw = $null
+    Write-Host ""
+    Write-Host "Tracing active. Play normally, then press ENTER here to stop."
+    [void](Read-Host)
+} finally {
+    $stopConsoleLine = Get-LineCount -Path $ConsoleLog
+    if ($RunFile) {
+        Set-Content -Path $RunFile -Value @("untrace") -Encoding ASCII
+        Start-Sleep -Milliseconds 1000
+        $confirmed = $null
+        if (Test-Path $ConsoleLog) {
+            $cLines = @(Get-Content -Path $ConsoleLog -ErrorAction SilentlyContinue)
+            if ($cLines.Count -gt $stopConsoleLine) {
+                $newC = @($cLines[$stopConsoleLine..($cLines.Count - 1)])
+                $confirmed = $newC | Where-Object { $_ -match 'stopped tracing|nothing is traced' } | Select-Object -Last 1
+            }
+        }
+        if ($confirmed) {
+            Write-Host "[OK] $confirmed"
+        } else {
+            Write-Host "[INFO] Sent untrace to $RunFile"
+        }
+    }
+}
 
-    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
-        if (-not $triggered -and (Test-Path $TraceLog)) {
-            $curLines = @(Get-Content -Path $TraceLog -ErrorAction SilentlyContinue)
-            if ($curLines.Count -gt $startTraceLine) {
-                $newLines = @($curLines[$startTraceLine..($curLines.Count - 1)])
-                $hit = $newLines | Where-Object { $_ -match $triggerRegex } | Select-Object -First 1
-                if ($hit) {
-                    $triggered = $true
-                    $postSw = [System.Diagnostics.Stopwatch]::StartNew()
-                    Write-Host "[TRIGGER] $hit"
-                    Write-Host "[INFO] Recording for ${PostTriggerSeconds}s more..."
+if (-not $aborted) {
+    if (Test-Path $TraceLog) {
+        $finalLines = @(Get-Content -Path $TraceLog -ErrorAction SilentlyContinue)
+        if ($finalLines.Count -gt $startTraceLine) {
+            $slice = @($finalLines[$startTraceLine..($finalLines.Count - 1)])
+            Set-Content -Path $OutSlice -Value $slice -Encoding UTF8
+            Write-Host "[OK] Saved $($slice.Count) lines to $OutSlice"
+            Invoke-ParseTrace -Path $OutSlice
+        } else {
+            Write-Host "[WARN] No new lines written to ViceTrace.log."
+        }
+    }
+
+    if (Test-Path $HookLog) {
+        $hookLines = @(Get-Content -Path $HookLog -ErrorAction SilentlyContinue)
+        if ($hookLines.Count -gt $startHookLine) {
+            $newHook = @($hookLines[$startHookLine..($hookLines.Count - 1)])
+            $p5New = @($newHook | Where-Object { $_ -match 'Phase5:' })
+            Write-Host ""
+            Write-Host "--- New ViceHook.log Phase5 Summary ---"
+            Write-Host "  Total new Phase5 lines: $($p5New.Count)"
+            if ($p5New.Count -gt 0) {
+                $groups = $p5New | ForEach-Object {
+                    if ($_ -match 'Phase5:\s+(\S+)') { $Matches[1] } else { "OTHER" }
+                } | Group-Object | Sort-Object Name
+                foreach ($g in $groups) {
+                    Write-Host ("    {0,-20} {1}" -f $g.Name, $g.Count)
                 }
             }
         }
-        if ($triggered -and $postSw.Elapsed.TotalSeconds -ge $PostTriggerSeconds) {
-            Write-Host "[OK] Post-trigger window complete (${PostTriggerSeconds}s)."
-            break
-        }
-        Start-Sleep -Seconds 1
-    }
-
-    if (-not $triggered) {
-        Write-Host "[WARN] Timed out after ${TimeoutSeconds}s with no trigger call."
-    }
-} finally {
-    if ($RunFile) {
-        Set-Content -Path $RunFile -Value @("untrace") -Encoding ASCII
-        Write-Host "[INFO] Sent untrace to $RunFile"
     }
 }
 
+Write-Host ""
+[void](Read-Host "Press ENTER to close")
 if ($aborted) { exit 1 }
-
-Start-Sleep -Milliseconds 1000
-
-if (Test-Path $TraceLog) {
-    $finalLines = @(Get-Content -Path $TraceLog -ErrorAction SilentlyContinue)
-    if ($finalLines.Count -gt $startTraceLine) {
-        $slice = @($finalLines[$startTraceLine..($finalLines.Count - 1)])
-        Set-Content -Path $OutSlice -Value $slice -Encoding UTF8
-        Write-Host "[OK] Saved $($slice.Count) lines to $OutSlice"
-        Invoke-ParseTrace -Path $OutSlice
-    } else {
-        Write-Host "[WARN] No new lines written to ViceTrace.log."
-    }
-}
-
-if (Test-Path $HookLog) {
-    $hookLines = @(Get-Content -Path $HookLog -ErrorAction SilentlyContinue)
-    if ($hookLines.Count -gt $startHookLine) {
-        $newHook = @($hookLines[$startHookLine..($hookLines.Count - 1)])
-        $p5New = @($newHook | Where-Object { $_ -match 'Phase5:' })
-        $engageCount = @($p5New | Where-Object { $_ -match 'Phase5:\s+THREAT_ENGAGE' }).Count
-        Write-Host ""
-        Write-Host "--- New ViceHook.log Phase5 Summary ---"
-        Write-Host "  Total new Phase5 lines: $($p5New.Count)"
-        Write-Host "  New THREAT_ENGAGE lines: $engageCount"
-    }
-}
