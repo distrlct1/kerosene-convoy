@@ -506,6 +506,32 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
         transition(unit, next, t);
     };
 
+    // Detect displaced driver (player took u.vehicle or guard exited vehicle) and detach vehicle.
+    if (u.state == UnitState::Escorting || u.state == UnitState::CombatInVehicle) {
+        const bool player_took_car =
+            (player.in_vehicle && player.vehicle.valid() && u.vehicle.valid() && player.vehicle == u.vehicle);
+        const EntityRef drv_veh = u.crew[0].valid() ? adapter_.get_vehicle_ped_is_in(u.crew[0]) : EntityRef{};
+        const bool driver_displaced = (u.vehicle.valid() && u.crew[0].valid() && drv_veh != u.vehicle);
+        if (player_took_car || driver_displaced) {
+            const char* reason = player_took_car ? "player_took_vehicle" : "driver_exited_vehicle";
+            char dmsg[96];
+            std::snprintf(dmsg, sizeof(dmsg),
+                          "Phase5: GUARD_DISPLACED slot=%d crew=0 reason=%s",
+                          u.slot_index + 1, reason);
+            diag_.log(LogLevel::Info, now_s, dmsg);
+            if (u.veh_racing_applied && u.vehicle.valid()) {
+                adapter_.set_vehicle_is_racing(u.vehicle, false);
+                u.veh_racing_applied = false;
+            }
+            u.vehicle = EntityRef{};
+            u.vehicle_adopted = false;
+            driving_.reset_drive_tracking(u, now_s);
+            driving_.relink_downstream_slots(u.slot_index, units_, now_s);
+            transition(u, active_threat.valid() ? UnitState::CombatOnFoot : UnitState::FollowingOnFoot, now_s);
+            return;
+        }
+    }
+
     // State transitions & actions
     switch (u.state) {
         case UnitState::Boarding: {
@@ -542,7 +568,7 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
                 transition(u, UnitState::CombatOnFoot, now_s);
                 return;
             }
-            if (player.in_vehicle) {
+            if (player.in_vehicle && u.vehicle.valid()) {
                 transition(u, UnitState::Escorting, now_s);
                 return;
             }

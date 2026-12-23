@@ -133,6 +133,8 @@ public:
     int drive_by_native_calls = 0;
     int register_target_calls = 0;
     int influences_wanted_calls = 0;
+    int on_foot_combat_style_on = 0;
+    int on_foot_combat_style_off = 0;
     std::map<uint64_t, bool> mock_ped_shooting;
     int setup_ally_calls = 0;
     int arm_calls = 0;
@@ -427,6 +429,10 @@ public:
     void set_vehicle_tyres_can_burst(const convoy::EntityRef&, bool) override {}
 
     void setup_ally_relationships(const convoy::EntityRef&, bool) override { ++setup_ally_calls; }
+    void set_ped_on_foot_combat_style(const convoy::EntityRef&, bool on_foot) override {
+        if (on_foot) ++on_foot_combat_style_on;
+        else ++on_foot_combat_style_off;
+    }
     void set_ped_combat_stats(const convoy::EntityRef&, float, float) override {}
     void give_and_select_weapon(const convoy::EntityRef&, convoy::ModelKey wk, bool holstered,
                                 int = -1, int crew_index = -1) override {
@@ -3412,6 +3418,175 @@ void test_phase5_v2_regressions() {
     }
 }
 
+void test_phase5_v3_regressions() {
+    using namespace convoy;
+
+    // 1. Displaced guard when player takes u.vehicle driver seat.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.player.speed_mps = 10.0f;
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(128, 0.0);
+        bool saw_displaced = false;
+        diag.set_sink([&](LogLevel, const std::string& line) {
+            if (line.find("Phase5: GUARD_DISPLACED") != std::string::npos) saw_displaced = true;
+        });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 1;
+        cfg.roe_posture = RoePosture::Defensive;
+        cfg.vehicle_driveby = true;
+        cfg.driveby_native = "drive_by";
+
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 16; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(brain.unit(0).state == UnitState::Escorting, "slot 0 starts in Escorting");
+
+        // Simulate active threat + player taking slot 0's vehicle + guard pushed on foot.
+        EntityRef threat{910, 0xABCD0001};
+        adapter.exists[910] = true; adapter.dead[910] = false; adapter.cop_peds[910] = true;
+        adapter.mock_wanted_level = 4;
+        adapter.threats = {threat};
+        const EntityRef drv = brain.unit(0).crew[0];
+        const EntityRef stolen_veh = brain.unit(0).vehicle;
+        adapter.player.vehicle = stolen_veh;
+        adapter.entity_veh[drv.a] = EntityRef{};
+
+        const int db_before = adapter.drive_by_native_calls;
+        const int combat_before = adapter.combat_calls;
+        const int escort_before = adapter.escort_calls;
+        now += 0.2; brain.tick(0.2, now); // Detects hijack, detaches vehicle, transitions CombatOnFoot
+        CHECK(saw_displaced, "logs Phase5: GUARD_DISPLACED");
+        CHECK(!brain.unit(0).vehicle.valid(), "detaches stolen vehicle from unit");
+        CHECK(brain.unit(0).state == UnitState::CombatOnFoot, "displaced guard enters CombatOnFoot");
+        now += 0.2; brain.tick(0.2, now); // Issues TASK_COMBAT_PED on foot
+        CHECK(adapter.combat_calls > combat_before, "displaced guard receives TASK_COMBAT_PED");
+        CHECK(adapter.drive_by_native_calls == db_before, "displaced guard does NOT receive TASK_DRIVE_BY");
+        CHECK(adapter.escort_calls == escort_before, "never calls refresh_vehicle_escort on player car");
+        CHECK(adapter.on_foot_combat_style_on >= 1, "applies WillAdvance on-foot combat style");
+    }
+
+    // 2. Sticky target hold suppresses rapid A->B switches inside 2.0s; dead A retargets immediately.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(128, 0.0);
+        std::vector<std::string> engage_lines;
+        diag.set_sink([&](LogLevel, const std::string& line) {
+            if (line.find("Phase5: THREAT_ENGAGE") != std::string::npos) engage_lines.push_back(line);
+        });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 1;
+        cfg.roe_posture = RoePosture::Defensive;
+        cfg.vehicle_driveby = true;
+        cfg.driveby_native = "drive_by";
+
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        EntityRef threat_a{920, 0x1111AAAA};
+        EntityRef threat_b{921, 0x2222BBBB};
+        adapter.exists[920] = true; adapter.dead[920] = false; adapter.cop_peds[920] = true;
+        adapter.exists[921] = true; adapter.dead[921] = false; adapter.cop_peds[921] = true;
+        adapter.mock_wanted_level = 3;
+        adapter.threats = {threat_a};
+
+        now += 0.2; brain.tick(0.2, now); // Escorting -> CombatInVehicle
+        now += 0.2; brain.tick(0.2, now); // Engages threat_a
+        CHECK(engage_lines.size() == 1 && engage_lines[0].find("0x1111AAAA") != std::string::npos,
+              "logs unique threat.b handle for target A");
+
+        // Flip threat ordering to {B, A} inside 2.0s hold while A is alive -> keeps A.
+        adapter.threats = {threat_b, threat_a};
+        const int db_after_a = adapter.drive_by_native_calls;
+        now += 0.5; brain.tick(0.5, now);
+        CHECK(adapter.drive_by_native_calls == db_after_a, "sticky hold prevents A->B flip inside 2.0s");
+
+        // Kill A inside 2.0s hold -> immediately retargets B.
+        adapter.dead[920] = true;
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(adapter.drive_by_native_calls > db_after_a, "dead target A immediately retargets B");
+        CHECK(engage_lines.size() == 2 && engage_lines[1].find("0x2222BBBB") != std::string::npos,
+              "logs unique threat.b handle for target B");
+    }
+
+    // 3. Shot latch captures a single-tick shot and resets after the 2.0s log flush.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(128, 0.0);
+        std::vector<std::string> shoot_lines;
+        diag.set_sink([&](LogLevel, const std::string& line) {
+            if (line.find("Phase5: SHOOT_CHECK") != std::string::npos) shoot_lines.push_back(line);
+        });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 1;
+        cfg.roe_posture = RoePosture::Defensive;
+        cfg.vehicle_driveby = true;
+
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        EntityRef threat{930, 0x3333CCCC};
+        adapter.exists[930] = true; adapter.dead[930] = false; adapter.cop_peds[930] = true;
+        adapter.mock_wanted_level = 3;
+        adapter.threats = {threat};
+        const EntityRef drv = brain.unit(0).crew[0];
+
+        now += 0.2; brain.tick(0.2, now); // Escorting -> CombatInVehicle
+        now += 0.2; brain.tick(0.2, now); // Initial flush (shooting=0, latched=0)
+        // Fire for 1 tick, then stop before the 2.0s flush.
+        adapter.mock_ped_shooting[drv.a] = true;
+        now += 0.2; brain.tick(0.2, now); // Edge transition logs shooting=1 latched=1
+        adapter.mock_ped_shooting[drv.a] = false;
+        now += 0.2; brain.tick(0.2, now); // Edge transition logs shooting=0 latched=1
+        CHECK(brain.unit(0).fired_in_window, "latch stays set until 2.0s interval flush");
+        // Advance past 2.0s interval flush.
+        now += 2.1; brain.tick(0.1, now);
+        CHECK(!brain.unit(0).fired_in_window, "latch resets after 2.0s interval flush");
+        bool saw_latched_1 = false;
+        for (const auto& l : shoot_lines) {
+            if (l.find("latched=1") != std::string::npos) saw_latched_1 = true;
+        }
+        CHECK(saw_latched_1, "SHOOT_CHECK reports latched=1 for single-tick shot");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3438,6 +3613,7 @@ int main() {
     run_test("phase4_standstill_gap_and_traffic_mood", test_phase4_standstill_gap_and_traffic_mood);
     run_test("phase5_combat_escort", test_phase5_combat_escort);
     run_test("phase5_v2_regressions", test_phase5_v2_regressions);
+    run_test("phase5_v3_regressions", test_phase5_v3_regressions);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);

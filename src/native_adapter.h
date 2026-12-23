@@ -166,6 +166,10 @@ public:
 
     // Combat, weapons, relationships
     virtual void setup_ally_relationships(const EntityRef& ped, bool friendly_fire) = 0;
+    virtual void set_ped_on_foot_combat_style(const EntityRef& ped, bool on_foot) {
+        (void)ped;
+        (void)on_foot;
+    }
     virtual void set_ped_combat_stats(const EntityRef& ped, float accuracy_0_100, float range_m) = 0;
     virtual void give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered,
                                         int slot_index = -1, int crew_index = -1) = 0;

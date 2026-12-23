@@ -7,10 +7,42 @@
 namespace convoy {
 namespace {
 
+constexpr double kStickyTargetHoldS       = 2.0;  // Hold live target to suppress A->B flip churn
 constexpr double kCombatTaskCooldownS     = 2.5;  // Min re-task interval on steady threat
 constexpr double kCombatChaseIntervalS    = 1.0;  // Independent TASK_VEHICLE_CHASE timer
 constexpr double kFollowCombatLogIntervalS = 5.0; // Throttle FOLLOW_COMBAT telemetry per slot
 constexpr double kShootCheckIntervalS     = 2.0;  // Throttle SHOOT_CHECK telemetry per slot
+
+void poll_and_log_shoot_check(
+    INativeAdapter& adapter,
+    Diagnostics& diag,
+    ConvoyUnit& u,
+    double now_s) {
+
+    bool any_shooting = false;
+    for (const auto& p : u.crew) {
+        if (p.valid() && !adapter.entity_is_dead(p) && adapter.is_ped_shooting(p)) {
+            any_shooting = true;
+            break;
+        }
+    }
+    if (any_shooting) {
+        u.fired_in_window = true;
+    }
+    const int shooting = any_shooting ? 1 : 0;
+    const bool interval_due = (now_s - u.last_shoot_check_s) >= kShootCheckIntervalS;
+    if (shooting != u.last_shooting_state || interval_due) {
+        char smsg[80];
+        std::snprintf(smsg, sizeof(smsg), "Phase5: SHOOT_CHECK slot=%d shooting=%d latched=%d",
+                      u.slot_index + 1, shooting, u.fired_in_window ? 1 : 0);
+        diag.log(LogLevel::Info, now_s, smsg);
+        u.last_shooting_state = shooting;
+        u.last_shoot_check_s = now_s;
+        if (interval_due) {
+            u.fired_in_window = false;
+        }
+    }
+}
 
 } // namespace
 
@@ -71,19 +103,29 @@ EntityRef CombatController::evaluate_threat(
                 }
             }
             auto threats = adapter_.find_hostile_threats_excluding(unit_pos, config_.engagement_range_m, exclude);
+            std::vector<EntityRef> valid_threats;
             for (const auto& t : threats) {
                 if (!t.valid() || !adapter_.entity_exists(t) || adapter_.entity_is_dead(t)) continue;
                 if (std::find(exclude.begin(), exclude.end(), t) != exclude.end()) continue;
                 if (config_.protect_story_leads && adapter_.is_story_lead(t)) continue;
                 if (!config_.target_protected_npcs && adapter_.is_protected_npc(t)) continue;
-                active_threat = t;
-                break;
+                if (distance_3d(adapter_.get_entity_coords(t), unit_pos) > config_.engagement_range_m) continue;
+                valid_threats.push_back(t);
+            }
+            if (!valid_threats.empty()) {
+                const bool hold_sticky =
+                    u.last_engaged_threat.valid() &&
+                    ((now_s - u.threat_acquired_s) < kStickyTargetHoldS) &&
+                    (std::find(valid_threats.begin(), valid_threats.end(), u.last_engaged_threat) != valid_threats.end());
+                active_threat = hold_sticky ? u.last_engaged_threat : valid_threats.front();
             }
         }
     }
 
     if (!active_threat.valid()) {
         u.last_engaged_threat = EntityRef{};
+        u.threat_acquired_s = -10.0;
+        u.fired_in_window = false;
         u.last_shooting_state = -1;
     }
     return active_threat;
@@ -129,18 +171,27 @@ void CombatController::refresh_combat(
     }
 
     const bool use_drive_by = (config_.driveby_native != "shoot_at_ped");
-    const uint32_t target_low32 = static_cast<uint32_t>(threat.a & 0xFFFFFFFFull);
+    const uint64_t raw_id = (threat.b != 0) ? threat.b : threat.a;
+    const uint32_t target_low32 = static_cast<uint32_t>(raw_id & 0xFFFFFFFFull);
     const int wanted = (last_wanted_level_ >= 0) ? last_wanted_level_ : adapter_.get_player_wanted_level();
 
     for (int k = 0; k < kMaxCrewPerSlot; ++k) {
         const EntityRef p = u.crew[k];
         if (!p.valid() || adapter_.entity_is_dead(p)) continue;
-        if (k == 0 && config_.disembark_policy == DisembarkPolicy::NeverLeaveDriver && in_vehicle) {
+        const bool ped_in_veh = in_vehicle && adapter_.get_vehicle_ped_is_in(p).valid();
+        if (!ped_in_veh && !u.on_foot_combat_style) {
+            adapter_.set_ped_on_foot_combat_style(p, true);
+            u.on_foot_combat_style = true;
+        } else if (ped_in_veh && u.on_foot_combat_style) {
+            adapter_.set_ped_on_foot_combat_style(p, false);
+            u.on_foot_combat_style = false;
+        }
+        if (k == 0 && config_.disembark_policy == DisembarkPolicy::NeverLeaveDriver && ped_in_veh) {
             continue;
         }
         adapter_.register_target(p, threat);
         const char* native_name = "TASK_COMBAT_PED";
-        if (in_vehicle && config_.vehicle_driveby) {
+        if (ped_in_veh && config_.vehicle_driveby) {
             if (use_drive_by) {
                 adapter_.task_drive_by(p, threat, config_.engagement_range_m);
                 native_name = "TASK_DRIVE_BY";
@@ -160,6 +211,9 @@ void CombatController::refresh_combat(
         if (!config_.all_guards_engage) break;
     }
 
+    if (target_changed) {
+        u.threat_acquired_s = now_s;
+    }
     u.last_engaged_threat = threat;
     u.last_combat_task_s = now_s;
 }
@@ -240,22 +294,7 @@ void CombatController::tick_combat_in_vehicle(
         }
     }
 
-    bool any_shooting = false;
-    for (const auto& p : u.crew) {
-        if (p.valid() && !adapter_.entity_is_dead(p) && adapter_.is_ped_shooting(p)) {
-            any_shooting = true;
-            break;
-        }
-    }
-    const int shooting = any_shooting ? 1 : 0;
-    if (shooting != u.last_shooting_state || (now_s - u.last_shoot_check_s) >= kShootCheckIntervalS) {
-        char smsg[64];
-        std::snprintf(smsg, sizeof(smsg), "Phase5: SHOOT_CHECK slot=%d shooting=%d",
-                      u.slot_index + 1, shooting);
-        diag_.log(LogLevel::Info, now_s, smsg);
-        u.last_shooting_state = shooting;
-        u.last_shoot_check_s = now_s;
-    }
+    poll_and_log_shoot_check(adapter_, diag_, u, now_s);
 }
 
 void CombatController::tick_combat_on_foot(
@@ -267,29 +306,13 @@ void CombatController::tick_combat_on_foot(
 
     if (!active_threat.valid()) {
         if (u.posted) transition(u, UnitState::HoldingPost, now_s);
-        else if (player.in_vehicle) transition(u, UnitState::Boarding, now_s);
+        else if (player.in_vehicle && u.vehicle.valid()) transition(u, UnitState::Boarding, now_s);
         else transition(u, UnitState::FollowingOnFoot, now_s);
         return;
     }
 
     refresh_combat(u, player, active_threat, false, now_s);
-
-    bool any_shooting = false;
-    for (const auto& p : u.crew) {
-        if (p.valid() && !adapter_.entity_is_dead(p) && adapter_.is_ped_shooting(p)) {
-            any_shooting = true;
-            break;
-        }
-    }
-    const int shooting = any_shooting ? 1 : 0;
-    if (shooting != u.last_shooting_state || (now_s - u.last_shoot_check_s) >= kShootCheckIntervalS) {
-        char smsg[64];
-        std::snprintf(smsg, sizeof(smsg), "Phase5: SHOOT_CHECK slot=%d shooting=%d",
-                      u.slot_index + 1, shooting);
-        diag_.log(LogLevel::Info, now_s, smsg);
-        u.last_shooting_state = shooting;
-        u.last_shoot_check_s = now_s;
-    }
+    poll_and_log_shoot_check(adapter_, diag_, u, now_s);
 }
 
 void CombatController::order_stay_follow_toggle(std::vector<ConvoyUnit>& units) {

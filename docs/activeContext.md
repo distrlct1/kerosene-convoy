@@ -4,18 +4,17 @@
 **Date:** 2026-12-23
 
 ## Current Focus
-Phase 5 v2 combat-escort fixes implemented, unit-tested, and deployed on `feat/phase5-combat-escort`. Ready for live chase verification with `scripts\grade_phase5_log.ps1`.
+Phase 5 v3 fixes implemented, unit-tested, and deployed on `feat/phase5-combat-escort`. Ready for live chase + carjacked-guard verification with `scripts\grade_phase5_log.ps1`.
 
 ## Active Files
-- `src/convoy_types.h`, `src/convoy_unit.h`, `src/preset_store.cpp`: `kWeaponDriverPistolHash` (`0x5875B5DC`), INI-only `driveby_native` (`drive_by`|`shoot_at_ped`), per-unit combat/chase/telemetry timers.
-- `src/native_adapter.h`, `src/vicehook_adapter.{h,cpp}`, `src/vicehook_spawner.{h,cpp}`: `register_target`, `task_drive_by` (`p5=0,p6=FALSE,p7=0`), `is_ped_shooting`, `set_vehicle_influences_wanted_level`, worker `Phase5: ARMED` log.
-- `src/fleet_manager.cpp`: driver seat (`crew == 0`) equips Klose K17 pistol; `SET_VEHICLE_INFLUENCES_WANTED_LEVEL(TRUE)` on unit hygiene.
-- `src/combat_controller.{h,cpp}`, `src/convoy_brain.cpp`: preserve follow driving during `CombatInVehicle`, per-unit `last_engaged_threat`, `2.5 s` combat cooldown, independent `1.0 s` chase timer, dead-driver promotion/relink, throttled `FOLLOW_COMBAT` & `SHOOT_CHECK`.
-- `tests/selftest.cpp`, `scripts/grade_phase5_log.ps1`: `test_phase5_v2_regressions` and automated session log grader.
+- `src/convoy_unit.h`, `src/native_adapter.h`, `src/vicehook_adapter.{h,cpp}`: `threat_acquired_s`, `fired_in_window` latch, `on_foot_combat_style`, `set_ped_on_foot_combat_style()` (`WillAdvance=2` + `CanChaseTargetOnFoot=17` verified from Kerosene).
+- `src/convoy_brain.cpp`: detect `player.vehicle == u.vehicle` or displaced driver, detach `u.vehicle`, log `Phase5: GUARD_DISPLACED`, transition to `CombatOnFoot`/`FollowingOnFoot`, guard `FollowingOnFoot -> Escorting` on valid `u.vehicle`.
+- `src/combat_controller.cpp`: log unique `threat.b & 0xFFFFFFFF`, `2.0 s` sticky target hold, per-ped `get_vehicle_ped_is_in(p).valid()` seat check, per-tick shot latch flushed at `2.0 s` `SHOOT_CHECK`.
+- `tests/selftest.cpp`, `scripts/grade_phase5_log.ps1`: `test_phase5_v3_regressions` (`24/24`), real `GUARD_DEAD` post-death check, `latched=1` shoot check, consecutive-run steady rate.
 
 ## Open Notes / Blockers
-- `TASK_DRIVE_BY` passes neutral `p5=0,p6=FALSE,p7=0` because Kerosene has no verified firing-pattern hash.
+- `TASK_DRIVE_BY` args remain unchanged (`p5=0,p6=FALSE,p7=0u`); Rockstar's `TASK_VEHICLE_CHASE` in `refresh_vehicle_escort()` only dispatches when `need_dispatch` is true (not every tick).
 - Do not merge into `main` until live chase grading passes.
 
 ## Next Atomic Step
-Run a live chase in GTA VI, then run `scripts\grade_phase5_log.ps1` to verify `ARMED`, `FOLLOW_COMBAT`, `THREAT_ENGAGE` rate, and `SHOOT_CHECK`.
+Run a live chase + take a guard's car, then run `scripts\grade_phase5_log.ps1`.

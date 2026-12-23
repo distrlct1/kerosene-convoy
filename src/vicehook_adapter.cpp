@@ -549,6 +549,15 @@ void ViceHookNativeAdapter::setup_ally_relationships(const EntityRef& ped, bool 
     for (int id : kDisableFlags) PED::SET_PED_COMBAT_ATTRIBUTES(p, id, FALSE);
 }
 
+void ViceHookNativeAdapter::set_ped_on_foot_combat_style(const EntityRef& ped, bool on_foot) {
+    if (!ped.valid()) return;
+    const Entity p = to_vh(ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(p)) return;
+    // Verified GTA VI v1.0.2.1 values (Kerosene engine.h:265, b1794606036.h:22,69, bodyguards.cpp:115).
+    PED::SET_PED_COMBAT_MOVEMENT(p, on_foot ? 2 : 0); // WillAdvance vs Stationary
+    PED::SET_PED_COMBAT_ATTRIBUTES(p, 17, on_foot ? TRUE : FALSE); // CanChaseTargetOnFoot
+}
+
 void ViceHookNativeAdapter::set_ped_combat_stats(const EntityRef& ped, float accuracy_0_100, float /*range_m*/) {
     if (!ped.valid()) return;
     PED::SET_PED_ACCURACY(to_vh(ped), static_cast<int>(accuracy_0_100));

@@ -95,6 +95,7 @@ public:
     void set_vehicle_tyres_can_burst(const EntityRef& veh, bool can_burst) override;
 
     void setup_ally_relationships(const EntityRef& ped, bool friendly_fire) override;
+    void set_ped_on_foot_combat_style(const EntityRef& ped, bool on_foot) override;
     void set_ped_combat_stats(const EntityRef& ped, float accuracy_0_100, float range_m) override;
     void give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered,
                                 int slot_index = -1, int crew_index = -1) override;
