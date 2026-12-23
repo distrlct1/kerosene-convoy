@@ -4,13 +4,14 @@
 #include "diagnostics.h"
 #include "driving_controller.h"
 #include "driving_trace.h"
+#include "fleet_regroup.h"
 #include "native_adapter.h"
+#include "saved_fleet_spawner.h"
 #include "saved_fleet_store.h"
 #include "spawn_manager.h"
 
 #include <functional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace convoy {
@@ -20,14 +21,7 @@ class FleetManager {
 public:
     using NotifyFn = std::function<void(const char*)>;
     using TransitionFn = std::function<void(ConvoyUnit&, UnitState, double)>;
-    struct RegroupResult {
-        int moved_count = 0;
-        int total_active_count = 0;
-        int found_count = 0;
-        int replaced_count = 0;
-        int fallback_count = 0;
-        int skipped_delete_count = 0;
-    };
+    using RegroupResult = convoy::RegroupResult;
 
     FleetManager(
         INativeAdapter& adapter,
@@ -116,27 +110,6 @@ public:
     int active_guard_count(const std::vector<ConvoyUnit>& units) const noexcept;
 
 private:
-    struct SavedSpawnBatch {
-        bool active = false;
-        int requested = 0;
-        int resolved = 0;
-        int spawned = 0;
-        bool hit_entity_limit = false;
-        bool hit_slot_cap = false;
-    };
-
-    struct PendingPartRestore {
-        int slot_index = -1;
-        EntityRef vehicle;
-        std::vector<uint32_t> saved_parts;
-        int wait_frames = 4;
-        bool applied = false;
-        int removed = 0;
-        int added = 0;
-        bool truncated = false;
-    };
-
-    void finalize_batch_if_done();
     ModelKey resolve_slot_vehicle_key(int slot_index, const PlayerSnapshot& player) const;
     ModelKey resolve_slot_ped_key(int slot_index, int crew_idx) const;
 
@@ -146,12 +119,10 @@ private:
     SpawnManager& spawner_;
     DrivingCallRecorder& trace_;
     DrivingController& driving_;
+    SavedFleetSpawner saved_spawner_;
     bool deployed_ = false;
     double last_now_s_ = 0.0;
     NotifyFn notify_cb_;
-    SavedSpawnBatch batch_{};
-    std::unordered_map<int, SavedCarRecord> batch_car_by_slot_;
-    std::vector<PendingPartRestore> pending_part_restores_;
 };
 
 } // namespace convoy

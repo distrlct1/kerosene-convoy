@@ -1,7 +1,8 @@
 # Progress (v0.0.1)
 
 ## Baseline Status
-- Current branch: `feat/phase4-traffic-mood` (Phase 4 standstill gap & auto `Calm`/`Cut-Up` mood atop `main`).
+- Current branch: `chore/structural-split` (Phase 2 structural split atop clean `main`).
+- Executed Phase 2 structural split (zero behavior changes): extracted `src/fleet_regroup.{h,cpp}` and `src/saved_fleet_spawner.{h,cpp}` from `src/fleet_manager.{h,cpp}`, extracted `src/vicehook_world.{h,cpp}` from `src/vicehook_adapter.{h,cpp}`, and updated `build.bat`. Kept `FleetManager` and `ViceHookNativeAdapter` public APIs unchanged.
 - Build: `build.bat` builds `build\ViceHook.lib`, `build\selftest.exe`, `build\ConvoyEscort.asi`, and runs `build\selftest.exe` automatically in step `[4/4]`.
 - Offline tests: `build\selftest.exe` prints pass/fail test count summary (21/21 passing).
 - Added standstill `TASK_VEHICLE_DRIVE_TO_COORD` (`0x104087u`, `6.0 m/s`, `0.5 m` stop radius, `6.0 m` approach-line gap) pull-up for stopped escort links in `7..45 m` (max `3` refreshes/stop, `>= 2.5 m` leader shift, `1.5 s` cooldown) and lowered standstill exit to `1.5 m/s` with immediate Clip A resume.

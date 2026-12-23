@@ -6,6 +6,7 @@
 #include "vehicle_catalog.h"
 #include "vicehook_hygiene.h"
 #include "vicehook_spawner.h"
+#include "vicehook_world.h"
 
 struct KeroseneApiV1;
 
@@ -118,6 +119,7 @@ private:
     VehicleCatalog catalog_;
     ViceHookSpawner spawner_;
     ViceHookHygiene hygiene_;
+    ViceHookWorld world_;
 };
 
 } // namespace convoy

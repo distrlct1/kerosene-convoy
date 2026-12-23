@@ -1,20 +1,22 @@
 # Active Context
 
-**Version:** v0.0.1 (branch `feat/phase4-traffic-mood`)
+**Version:** v0.0.1 (branch `chore/structural-split`)
 **Date:** 2026-12-23
 
 ## Current Focus
-Phase 4 closed out: tight standstill `TASK_VEHICLE_DRIVE_TO_COORD` pull-up (`0x104087u`, `6.0 m` gap, `7..45 m` trigger, `0.5 m` stop radius, `1.5 m/s` exit) and auto `Calm`/`Cut-Up` mood finalized; temporary telemetry deleted.
+Phase 2 structural split complete (zero behavior changes). Public APIs of `FleetManager` and `ViceHookNativeAdapter` remain unchanged.
 
 ## Active Files
-- `src/convoy_unit.h`: Per-unit `standstill_pullup_active`, `standstill_pullup_count`, `last_standstill_pullup_s`, `last_pullup_leader_pos`.
-- `src/driving_controller.{h,cpp}`: Functional standstill pull-up and `Calm`/`Cut-Up` mood FSM; temporary diagnostic fields/logging removed.
-- `AGENTS.md`: Added lazy-load index entry for `/docs/roadmap_spec.md` (Phases 5-7).
-- `tests/selftest.cpp`: Full Phase 4 coverage (21/21 passing).
+- `src/fleet_regroup.{h,cpp}`: Extracted `RegroupResult` and `regroup_surviving_units_near()`.
+- `src/saved_fleet_spawner.{h,cpp}`: Extracted `SavedFleetSpawner` (`SavedSpawnBatch`, `PendingPartRestore`, capture, batch spawn, part restore).
+- `src/fleet_manager.{h,cpp}`: Delegates regroup and saved-fleet spawn to extracted modules.
+- `src/vicehook_world.{h,cpp}`: Extracted `ViceHookWorld` (vehicle parts, ground probes, aimed entity, closest/parked vehicle queries, ambient delete).
+- `src/vicehook_adapter.{h,cpp}`: Composes `ViceHookWorld` following `ViceHookSpawner` / `ViceHookHygiene`.
+- `build.bat`: Added `fleet_regroup.cpp` and `saved_fleet_spawner.cpp` to both targets, and `vicehook_world.cpp` to `ConvoyEscort.asi`.
 
 ## Open Notes / Blockers
-- `Driving Style` (`Normal`/`Tactical`/`Fast`) remains strictly for fallback `resolve_driving_style()` and Clip B pace.
-- `docs/roadmap_spec.md` remains untracked unless included in commit.
+- No runtime behavior, constants, thresholds, native calls, or log strings changed.
+- Do not split `driving_controller.cpp` in this task.
 
 ## Next Atomic Step
-Review Phase 4 close-out diff and approve commit/merge before planning Phase 5.
+Review `chore/structural-split` diff and approve commit/merge.
