@@ -118,6 +118,8 @@ void KEROSENE_CALL arm_worker_job(void* user) {
         if (mx <= 0) mx = 9999;
         WEAPON::SET_PED_AMMO_BY_TYPE(p, ammo, mx, 0);
     }
+    // Keep clip full without calling SET_AMMO_IN_CLIP (crashes GTA VI 1.0.2.1 per Kerosene ammo.cpp:6-7).
+    WEAPON::SET_PED_INFINITE_AMMO_CLIP(p, TRUE);
 
     if (job->holstered) {
         WEAPON::SET_CURRENT_PED_WEAPON(p, kWeaponUnarmedHash, TRUE, 0, FALSE, FALSE, 0);

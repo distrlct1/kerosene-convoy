@@ -7,11 +7,12 @@
 namespace convoy {
 namespace {
 
-constexpr double kStickyTargetHoldS       = 2.0;  // Hold live target to suppress A->B flip churn
-constexpr double kCombatTaskCooldownS     = 2.5;  // Min re-task interval on steady threat
-constexpr double kCombatChaseIntervalS    = 1.0;  // Independent TASK_VEHICLE_CHASE timer
-constexpr double kFollowCombatLogIntervalS = 5.0; // Throttle FOLLOW_COMBAT telemetry per slot
-constexpr double kShootCheckIntervalS     = 2.0;  // Throttle SHOOT_CHECK telemetry per slot
+constexpr double kStickyTargetHoldS        = 2.0;  // Hold live target to suppress A->B flip churn
+constexpr double kCombatTaskCooldownS      = 2.5;  // Min re-task interval on steady threat
+constexpr double kCombatChaseIntervalS     = 1.0;  // Independent TASK_VEHICLE_CHASE timer
+constexpr double kFollowCombatLogIntervalS = 15.0; // Throttle FOLLOW_COMBAT telemetry per slot
+constexpr double kShootCheckIntervalS      = 5.0;  // Steady-state SHOOT_CHECK flush per slot
+constexpr double kShootEdgeMinIntervalS    = 2.0;  // Min gap for rising-edge shooting=1 flush
 
 void poll_and_log_shoot_check(
     INativeAdapter& adapter,
@@ -20,27 +21,34 @@ void poll_and_log_shoot_check(
     double now_s) {
 
     bool any_shooting = false;
+    bool any_driveby = false;
     for (const auto& p : u.crew) {
-        if (p.valid() && !adapter.entity_is_dead(p) && adapter.is_ped_shooting(p)) {
-            any_shooting = true;
-            break;
+        if (p.valid() && !adapter.entity_is_dead(p)) {
+            if (adapter.is_ped_shooting(p)) any_shooting = true;
+            if (adapter.is_ped_doing_driveby(p)) any_driveby = true;
         }
     }
     if (any_shooting) {
         u.fired_in_window = true;
     }
     const int shooting = any_shooting ? 1 : 0;
-    const bool interval_due = (now_s - u.last_shoot_check_s) >= kShootCheckIntervalS;
-    if (shooting != u.last_shooting_state || interval_due) {
-        char smsg[80];
-        std::snprintf(smsg, sizeof(smsg), "Phase5: SHOOT_CHECK slot=%d shooting=%d latched=%d",
-                      u.slot_index + 1, shooting, u.fired_in_window ? 1 : 0);
+    const int driveby = any_driveby ? 1 : 0;
+    const double elapsed = now_s - u.last_shoot_check_s;
+    const bool interval_due = elapsed >= kShootCheckIntervalS;
+    const bool rising_edge_due = (shooting == 1 && u.last_shooting_state != 1 && elapsed >= kShootEdgeMinIntervalS);
+    if (interval_due || rising_edge_due) {
+        char smsg[96];
+        std::snprintf(smsg, sizeof(smsg),
+                      "Phase5: SHOOT_CHECK slot=%d shooting=%d latched=%d driveby=%d",
+                      u.slot_index + 1, shooting, u.fired_in_window ? 1 : 0, driveby);
         diag.log(LogLevel::Info, now_s, smsg);
         u.last_shooting_state = shooting;
         u.last_shoot_check_s = now_s;
         if (interval_due) {
             u.fired_in_window = false;
         }
+    } else if (shooting == 0 && u.last_shooting_state == 1) {
+        u.last_shooting_state = 0;
     }
 }
 
@@ -172,8 +180,8 @@ void CombatController::refresh_combat(
 
     const bool use_drive_by = (config_.driveby_native != "shoot_at_ped");
     const uint64_t raw_id = (threat.b != 0) ? threat.b : threat.a;
-    const uint32_t target_low32 = static_cast<uint32_t>(raw_id & 0xFFFFFFFFull);
     const int wanted = (last_wanted_level_ >= 0) ? last_wanted_level_ : adapter_.get_player_wanted_level();
+    bool issued_any = false;
 
     for (int k = 0; k < kMaxCrewPerSlot; ++k) {
         const EntityRef p = u.crew[k];
@@ -189,6 +197,10 @@ void CombatController::refresh_combat(
         if (k == 0 && config_.disembark_policy == DisembarkPolicy::NeverLeaveDriver && ped_in_veh) {
             continue;
         }
+        // Keep active drive-by running on the same sticky target without resetting aim/lean-out animation.
+        if (ped_in_veh && config_.vehicle_driveby && !target_changed && adapter_.is_ped_doing_driveby(p)) {
+            continue;
+        }
         adapter_.register_target(p, threat);
         const char* native_name = "TASK_COMBAT_PED";
         if (ped_in_veh && config_.vehicle_driveby) {
@@ -202,10 +214,11 @@ void CombatController::refresh_combat(
         } else {
             adapter_.task_combat_ped(p, threat);
         }
-        char tmsg[144];
+        issued_any = true;
+        char tmsg[160];
         std::snprintf(tmsg, sizeof(tmsg),
-                      "Phase5: THREAT_ENGAGE slot=%d crew=%d target=0x%08X roe=%s wanted=%d native=%s",
-                      u.slot_index + 1, k, target_low32,
+                      "Phase5: THREAT_ENGAGE slot=%d crew=%d target=0x%016llX roe=%s wanted=%d native=%s",
+                      u.slot_index + 1, k, static_cast<unsigned long long>(raw_id),
                       to_string(config_.roe_posture), wanted, native_name);
         diag_.log(LogLevel::Info, now_s, tmsg);
         if (!config_.all_guards_engage) break;
@@ -214,8 +227,10 @@ void CombatController::refresh_combat(
     if (target_changed) {
         u.threat_acquired_s = now_s;
     }
-    u.last_engaged_threat = threat;
-    u.last_combat_task_s = now_s;
+    if (issued_any || target_changed) {
+        u.last_engaged_threat = threat;
+        u.last_combat_task_s = now_s;
+    }
 }
 
 void CombatController::tick_holding_post(

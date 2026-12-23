@@ -135,7 +135,10 @@ public:
     int influences_wanted_calls = 0;
     int on_foot_combat_style_on = 0;
     int on_foot_combat_style_off = 0;
+    int infinite_ammo_clip_calls = 0;
+    bool last_infinite_ammo_clip = false;
     std::map<uint64_t, bool> mock_ped_shooting;
+    std::map<uint64_t, bool> mock_ped_doing_driveby;
     int setup_ally_calls = 0;
     int arm_calls = 0;
     convoy::ModelKey last_armed_weapon = 0;
@@ -452,6 +455,14 @@ public:
     bool is_ped_shooting(const convoy::EntityRef& ped) override {
         auto it = mock_ped_shooting.find(ped.a);
         return it != mock_ped_shooting.end() && it->second;
+    }
+    bool is_ped_doing_driveby(const convoy::EntityRef& ped) override {
+        auto it = mock_ped_doing_driveby.find(ped.a);
+        return it != mock_ped_doing_driveby.end() && it->second;
+    }
+    void set_ped_infinite_ammo_clip(const convoy::EntityRef&, bool infinite) override {
+        ++infinite_ammo_clip_calls;
+        last_infinite_ammo_clip = infinite;
     }
     void set_vehicle_influences_wanted_level(const convoy::EntityRef&, bool on) override {
         if (on) ++influences_wanted_calls;
@@ -3516,8 +3527,8 @@ void test_phase5_v3_regressions() {
 
         now += 0.2; brain.tick(0.2, now); // Escorting -> CombatInVehicle
         now += 0.2; brain.tick(0.2, now); // Engages threat_a
-        CHECK(engage_lines.size() == 1 && engage_lines[0].find("0x1111AAAA") != std::string::npos,
-              "logs unique threat.b handle for target A");
+        CHECK(engage_lines.size() == 1 && engage_lines[0].find("0x000000001111AAAA") != std::string::npos,
+              "logs full 64-bit threat.b handle for target A");
 
         // Flip threat ordering to {B, A} inside 2.0s hold while A is alive -> keeps A.
         adapter.threats = {threat_b, threat_a};
@@ -3529,8 +3540,8 @@ void test_phase5_v3_regressions() {
         adapter.dead[920] = true;
         now += 0.2; brain.tick(0.2, now);
         CHECK(adapter.drive_by_native_calls > db_after_a, "dead target A immediately retargets B");
-        CHECK(engage_lines.size() == 2 && engage_lines[1].find("0x2222BBBB") != std::string::npos,
-              "logs unique threat.b handle for target B");
+        CHECK(engage_lines.size() == 2 && engage_lines[1].find("0x000000002222BBBB") != std::string::npos,
+              "logs full 64-bit threat.b handle for target B");
     }
 
     // 3. Shot latch captures a single-tick shot and resets after the 2.0s log flush.
@@ -3569,22 +3580,100 @@ void test_phase5_v3_regressions() {
         const EntityRef drv = brain.unit(0).crew[0];
 
         now += 0.2; brain.tick(0.2, now); // Escorting -> CombatInVehicle
-        now += 0.2; brain.tick(0.2, now); // Initial flush (shooting=0, latched=0)
-        // Fire for 1 tick, then stop before the 2.0s flush.
+        now += 0.2; brain.tick(0.2, now); // Initial flush (shooting=0, latched=0, driveby=0)
+        // Fire for 1 tick, then stop before the 5.0s steady-state flush.
         adapter.mock_ped_shooting[drv.a] = true;
-        now += 0.2; brain.tick(0.2, now); // Edge transition logs shooting=1 latched=1
+        now += 0.2; brain.tick(0.2, now); // Latches shot inside 2.0s edge window
         adapter.mock_ped_shooting[drv.a] = false;
-        now += 0.2; brain.tick(0.2, now); // Edge transition logs shooting=0 latched=1
-        CHECK(brain.unit(0).fired_in_window, "latch stays set until 2.0s interval flush");
-        // Advance past 2.0s interval flush.
-        now += 2.1; brain.tick(0.1, now);
-        CHECK(!brain.unit(0).fired_in_window, "latch resets after 2.0s interval flush");
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(brain.unit(0).fired_in_window, "latch stays set until 5.0s interval flush");
+        // Advance past 5.0s interval flush.
+        now += 5.1; brain.tick(0.1, now);
+        CHECK(!brain.unit(0).fired_in_window, "latch resets after 5.0s interval flush");
         bool saw_latched_1 = false;
+        bool saw_driveby_field = false;
         for (const auto& l : shoot_lines) {
             if (l.find("latched=1") != std::string::npos) saw_latched_1 = true;
+            if (l.find("driveby=") != std::string::npos) saw_driveby_field = true;
         }
         CHECK(saw_latched_1, "SHOOT_CHECK reports latched=1 for single-tick shot");
+        CHECK(saw_driveby_field, "SHOOT_CHECK includes driveby=<0|1> field");
     }
+}
+
+void test_phase5_v4_regressions() {
+    using namespace convoy;
+
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.exists[1] = true;
+    adapter.exists[2] = true;
+
+    Diagnostics diag(128, 0.0);
+    std::vector<std::string> engage_lines;
+    diag.set_sink([&](LogLevel, const std::string& line) {
+        if (line.find("Phase5: THREAT_ENGAGE") != std::string::npos) engage_lines.push_back(line);
+    });
+
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 1;
+    cfg.slots[0].crew_count = 1;
+    cfg.roe_posture = RoePosture::Defensive;
+    cfg.vehicle_driveby = true;
+    cfg.driveby_native = "drive_by";
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    double now = 0.0;
+    brain.deploy_all(now);
+    for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+    // 4. Arming path enables infinite ammo clip.
+    CHECK(adapter.infinite_ammo_clip_calls >= 1 && adapter.last_infinite_ammo_clip,
+          "arming enables SET_PED_INFINITE_AMMO_CLIP(true)");
+
+    const EntityRef drv = brain.unit(0).crew[0];
+    // Two distinct cops sharing the exact same low 32 bits (0x6B2BADE6).
+    EntityRef cop1{100, 0x000200016B2BADE6ull};
+    EntityRef cop2{100, 0x000200026B2BADE6ull};
+    adapter.exists[100] = true;
+    adapter.dead[100] = false;
+    adapter.cop_peds[100] = true;
+    adapter.mock_wanted_level = 3;
+    adapter.threats = {cop1};
+
+    now += 0.2; brain.tick(0.2, now); // Escorting -> CombatInVehicle
+    now += 0.2; brain.tick(0.2, now); // Initial TASK_DRIVE_BY for cop1
+    CHECK(adapter.drive_by_native_calls == 1, "issues initial TASK_DRIVE_BY for cop1");
+
+    // 1. Same target + is_ped_doing_driveby == true skips re-issue after 2.5s.
+    adapter.mock_ped_doing_driveby[drv.a] = true;
+    now += 3.0; brain.tick(0.2, now);
+    CHECK(adapter.drive_by_native_calls == 1 && engage_lines.size() == 1,
+          "skips re-issue and THREAT_ENGAGE log while is_ped_doing_driveby is true");
+
+    // 3. Target change (same low 32 bits, different upper 32 bits) re-issues even when doing_driveby == true.
+    adapter.threats = {cop2};
+    now += 0.2; brain.tick(0.2, now);
+    CHECK(adapter.drive_by_native_calls == 2 && engage_lines.size() == 2,
+          "target change re-issues immediately even while is_ped_doing_driveby is true");
+
+    // 5. Full 64-bit threat.b values logged distinctly.
+    CHECK(engage_lines[0].find("target=0x000200016B2BADE6") != std::string::npos,
+          "logs full 64-bit target for cop1");
+    CHECK(engage_lines[1].find("target=0x000200026B2BADE6") != std::string::npos,
+          "logs full 64-bit target for cop2");
+
+    // 2. Same target + is_ped_doing_driveby == false does NOT re-issue before 2.5s, DOES re-issue after 2.5s.
+    adapter.mock_ped_doing_driveby[drv.a] = false;
+    now += 1.0; brain.tick(0.2, now);
+    CHECK(adapter.drive_by_native_calls == 2, "does not re-issue before 2.5s cooldown");
+    now += 1.6; brain.tick(0.2, now);
+    CHECK(adapter.drive_by_native_calls == 3, "re-issues after 2.5s when is_ped_doing_driveby is false");
 }
 
 } // namespace
@@ -3614,6 +3703,7 @@ int main() {
     run_test("phase5_combat_escort", test_phase5_combat_escort);
     run_test("phase5_v2_regressions", test_phase5_v2_regressions);
     run_test("phase5_v3_regressions", test_phase5_v3_regressions);
+    run_test("phase5_v4_regressions", test_phase5_v4_regressions);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);

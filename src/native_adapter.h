@@ -182,6 +182,11 @@ public:
         task_driveby_target(ped, target);
     }
     virtual bool is_ped_shooting(const EntityRef& ped) { (void)ped; return false; }
+    virtual bool is_ped_doing_driveby(const EntityRef& ped) { (void)ped; return false; }
+    virtual void set_ped_infinite_ammo_clip(const EntityRef& ped, bool infinite) {
+        (void)ped;
+        (void)infinite;
+    }
     virtual void set_vehicle_influences_wanted_level(const EntityRef& veh, bool influences) {
         (void)veh;
         (void)influences;

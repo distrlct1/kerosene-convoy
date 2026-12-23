@@ -115,15 +115,16 @@ foreach ($line in $shootLines) {
     if ($line -match 'slot=(\d+)') {
         $s = $Matches[1]
         if (-not $slotShoot.ContainsKey($s)) {
-            $slotShoot[$s] = @{ total = 0; s1 = 0; l1 = 0 }
+            $slotShoot[$s] = @{ total = 0; s1 = 0; l1 = 0; d1 = 0 }
         }
         $slotShoot[$s].total++
         if ($line -match 'shooting=1') { $slotShoot[$s].s1++ }
         if ($line -match 'latched=1')  { $slotShoot[$s].l1++ }
+        if ($line -match 'driveby=1')  { $slotShoot[$s].d1++ }
     }
 }
 
-Write-Host "=== Phase 5 v3 Log Grade ==="
+Write-Host "=== Phase 5 v4 Log Grade ==="
 Write-Host "Log: $LogPath (session lines: $($session.Count), start line: $($startIdx + 1))"
 
 $deadDetail = if ($guardDeadIssues.Count -eq 0) {
@@ -152,7 +153,7 @@ if ($slotShoot.Count -gt 0) {
     Write-Host "--- Per-Slot SHOOT_CHECK ---"
     foreach ($s in ($slotShoot.Keys | Sort-Object)) {
         $d = $slotShoot[$s]
-        Write-Host ("  slot={0}: shooting=1 ({1}), latched=1 ({2}), total={3}" -f $s, $d.s1, $d.l1, $d.total)
+        Write-Host ("  slot={0}: shooting=1 ({1}), latched=1 ({2}), driveby=1 ({3}), total={4}" -f $s, $d.s1, $d.l1, $d.d1, $d.total)
     }
 }
 

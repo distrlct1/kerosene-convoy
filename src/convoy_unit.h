@@ -55,8 +55,8 @@ struct ConvoyUnit {
     double threat_acquired_s = -10.0;
     double last_combat_task_s = -10.0;
     double last_chase_refresh_s = -10.0;
-    double last_follow_combat_log_s = -10.0;
-    double last_shoot_check_s = -10.0;
+    double last_follow_combat_log_s = -100.0;
+    double last_shoot_check_s = -100.0;
     int last_shooting_state = -1;
     bool fired_in_window = false;
     bool on_foot_combat_style = false;

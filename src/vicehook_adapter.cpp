@@ -610,6 +610,20 @@ bool ViceHookNativeAdapter::is_ped_shooting(const EntityRef& ped) {
     return PED::IS_PED_SHOOTING(p) != FALSE;
 }
 
+bool ViceHookNativeAdapter::is_ped_doing_driveby(const EntityRef& ped) {
+    if (!ped.valid()) return false;
+    const Entity p = to_vh(ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(p)) return false;
+    return PED::IS_PED_DOING_DRIVEBY(p) != FALSE;
+}
+
+void ViceHookNativeAdapter::set_ped_infinite_ammo_clip(const EntityRef& ped, bool infinite) {
+    if (!ped.valid()) return;
+    const Entity p = to_vh(ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(p)) return;
+    WEAPON::SET_PED_INFINITE_AMMO_CLIP(p, infinite ? TRUE : FALSE);
+}
+
 void ViceHookNativeAdapter::set_vehicle_influences_wanted_level(const EntityRef& veh, bool influences) {
     if (!veh.valid()) return;
     const Entity v = to_vh(veh);

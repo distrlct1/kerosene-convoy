@@ -105,6 +105,8 @@ public:
     void task_driveby_target(const EntityRef& ped, const EntityRef& target) override;
     void task_drive_by(const EntityRef& ped, const EntityRef& target, float range_m) override;
     bool is_ped_shooting(const EntityRef& ped) override;
+    bool is_ped_doing_driveby(const EntityRef& ped) override;
+    void set_ped_infinite_ammo_clip(const EntityRef& ped, bool infinite) override;
     void set_vehicle_influences_wanted_level(const EntityRef& veh, bool influences) override;
 
     float get_entity_health_ratio(const EntityRef& e) override;

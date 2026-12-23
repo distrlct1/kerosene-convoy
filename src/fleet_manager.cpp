@@ -559,6 +559,7 @@ void FleetManager::handle_spawn_result(
                 if (wk == 0) wk = loadout_weapon_key(config_.combat_loadout);
                 if (wk != 0 && !u.crew_armed[res.crew_index]) {
                     adapter_.give_and_select_weapon(ped, wk, config_.weapons_holstered, res.slot_index + 1, res.crew_index);
+                    adapter_.set_ped_infinite_ammo_clip(ped, true);
                     u.crew_armed[res.crew_index] = true;
                     char amsg[112];
                     std::snprintf(amsg, sizeof(amsg),
@@ -691,6 +692,7 @@ void FleetManager::rearm_active_crew(std::vector<ConvoyUnit>& units) {
             if (!p.valid() || !adapter_.entity_exists(p) || adapter_.entity_is_dead(p)) continue;
             const ModelKey seat_wk = (k == 0) ? kWeaponDriverPistolHash : wk;
             adapter_.give_and_select_weapon(p, seat_wk, config_.weapons_holstered, u.slot_index + 1, k);
+            adapter_.set_ped_infinite_ammo_clip(p, true);
             u.crew_armed[k] = true;
             char amsg[112];
             std::snprintf(amsg, sizeof(amsg),
