@@ -84,6 +84,7 @@ public:
     void deploy();
     bool dismiss_and_reset();
     void emergency_regroup();
+    std::string test_regroup_nearby();
     int expand_fleet_slots(int add_count = kFleetExpandStep);
     AdoptActionResult adopt_closest_vehicle();
     bool remove_driver(int slot_index);

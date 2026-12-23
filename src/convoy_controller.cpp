@@ -105,6 +105,12 @@ void ConvoyController::emergency_regroup() {
     brain_.emergency_regroup(0.0);
 }
 
+std::string ConvoyController::test_regroup_nearby() {
+    const std::string msg = brain_.trigger_regroup_now();
+    brain_.notify_user(msg.c_str());
+    return msg;
+}
+
 int ConvoyController::expand_fleet_slots(int add_count) {
     return brain_.expand_fleet_slots(add_count);
 }

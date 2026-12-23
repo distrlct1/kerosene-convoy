@@ -20,6 +20,14 @@ class FleetManager {
 public:
     using NotifyFn = std::function<void(const char*)>;
     using TransitionFn = std::function<void(ConvoyUnit&, UnitState, double)>;
+    struct RegroupResult {
+        int moved_count = 0;
+        int total_active_count = 0;
+        int found_count = 0;
+        int replaced_count = 0;
+        int fallback_count = 0;
+        int skipped_delete_count = 0;
+    };
 
     FleetManager(
         INativeAdapter& adapter,
@@ -97,6 +105,12 @@ public:
         const std::function<int(int)>& expand_slots_fn);
 
     void tick_part_restores();
+
+    RegroupResult regroup_surviving_units_near(
+        std::vector<ConvoyUnit>& units,
+        const Vec3& anchor_hint,
+        float fallback_heading_rad,
+        float spacing_m = 7.5f);
 
     int active_unit_count(const std::vector<ConvoyUnit>& units) const noexcept;
     int active_guard_count(const std::vector<ConvoyUnit>& units) const noexcept;

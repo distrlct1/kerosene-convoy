@@ -559,6 +559,12 @@ void UiMenu::build(const KeroseneApiV1* api) {
             self->sync_fleet_labels();
         }, this);
 
+    api->add_action(c, adv, "Test Parked-Car Swap",
+        "Runs the Wasted/Busted regroup right here to test replacing nearby parked cars.",
+        [](void* u) {
+            static_cast<UiMenu*>(u)->controller_.test_regroup_nearby();
+        }, this);
+
     keep(api->add_toggle(c, adv, "Driving Trace Log",
         "Writes AI driving debug logs to convoy_trace.log.",
         cfg.trace_driving_calls ? 1 : 0,

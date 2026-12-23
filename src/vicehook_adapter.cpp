@@ -12,6 +12,8 @@
 #include "natives.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <vector>
 
 namespace convoy {
@@ -44,6 +46,15 @@ inline Vec3 from_vh_vec(const Vector3& v) noexcept {
 // ENTITY::GET_ENTITY_MODEL in natives.h returns 32-bit Hash; invoke directly as uint64_t to preserve 64-bit model keys.
 inline uint64_t get_entity_model64(Entity e) {
     return vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, e);
+}
+
+// Corroborated boat/train checks invoked with 64-bit model key (matches Kerosene game.cpp pattern).
+inline bool is_model_boat64(uint64_t key) {
+    return key != 0 && (vh::invoke<uint64_t>(0xA48BC4EA86630383ull, key) & 0xFFull) != 0;
+}
+
+inline bool is_model_train64(uint64_t key) {
+    return key != 0 && (vh::invoke<uint64_t>(0x3E120E8B03F73707ull, key) & 0xFFull) != 0;
 }
 
 } // namespace
@@ -85,6 +96,11 @@ PlayerSnapshot ViceHookNativeAdapter::query_player() {
         snap.speed_mps = ENTITY::GET_ENTITY_SPEED(ped);
     }
     return snap;
+}
+
+bool ViceHookNativeAdapter::is_screen_faded_or_switching() const {
+    return (CAM::IS_SCREEN_FADED_OUT() != FALSE) ||
+           (STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS() != FALSE);
 }
 
 bool ViceHookNativeAdapter::entity_exists(const EntityRef& e) {
@@ -217,6 +233,19 @@ bool ViceHookNativeAdapter::find_safe_ground_near(const Vec3& near_pos, float ma
     return false;
 }
 
+bool ViceHookNativeAdapter::get_ground_z_at(const Vec3& pos, float& out_z) {
+    float gz = pos.z;
+    Vector3 normal{};
+    if (MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(
+            to_vh_vec(Vec3{pos.x, pos.y, pos.z + 25.0f}),
+            reinterpret_cast<Any>(&gz),
+            reinterpret_cast<Any>(&normal))) {
+        out_z = gz;
+        return true;
+    }
+    return false;
+}
+
 bool ViceHookNativeAdapter::get_aimed_entity(EntityRef& out_target) {
     Entity hit{};
     if (PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(0, reinterpret_cast<Any>(&hit)) && hit.valid()) {
@@ -273,6 +302,126 @@ bool ViceHookNativeAdapter::find_closest_vehicle(
     return true;
 }
 
+std::vector<ParkedSpotCandidate> ViceHookNativeAdapter::find_parked_ambient_vehicles(
+    const Vec3& center, float min_dist_m, float max_dist_m, const std::vector<EntityRef>& exclude) {
+
+    std::vector<ParkedSpotCandidate> out;
+    int pool = 0;
+    int in_range = 0;
+    int rej_z = 0;
+    float sample_dz = 0.0f;
+    int rej_drv = 0;
+    int rej_pop = 0;
+    uint32_t sample_pop = 0;
+    int rej_spd = 0;
+    float sample_spd = 0.0f;
+    int rej_seat = 0;
+    int rej_pass = 0;
+    int sample_pass = 0;
+    int rej_boat = 0;
+    int rej_train = 0;
+
+    const Entity me = PLAYER::PLAYER_PED_ID();
+    const Entity my_veh = (me.valid() && ENTITY::DOES_ENTITY_EXIST(me))
+        ? PED::GET_VEHICLE_PED_IS_USING(me, FALSE)
+        : Entity{};
+
+    const int total = worldGetAll(VH_WORLD_VEHICLES, nullptr, 0);
+    if (total > 0) {
+        std::vector<Entity> vehs(static_cast<size_t>(total));
+        const int n = worldGetAll(VH_WORLD_VEHICLES, vehs.data(), total);
+        pool = (n > 0) ? n : 0;
+
+        for (int i = 0; i < pool; ++i) {
+            const Entity v = vehs[i];
+            if (!v.valid() || v == my_veh) continue;
+
+            const EntityRef ref = from_vh(v);
+            if (std::find(exclude.begin(), exclude.end(), ref) != exclude.end()) continue;
+            if (!ENTITY::DOES_ENTITY_EXIST(v) || ENTITY::IS_ENTITY_DEAD(v) != FALSE) continue;
+
+            const Vec3 pos = from_vh_vec(ENTITY::GET_ENTITY_COORDS(v, TRUE));
+            const float dx = pos.x - center.x;
+            const float dy = pos.y - center.y;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            if (dist < min_dist_m || dist > max_dist_m) continue;
+            ++in_range;
+
+            const float dz = pos.z - center.z;
+            if (std::fabs(dz) > kMaxSameLevelDeltaZM) {
+                if (rej_z == 0) sample_dz = dz;
+                ++rej_z;
+                continue;
+            }
+
+            if (VEHICLE::IS_VEHICLE_DRIVEABLE(v, FALSE, FALSE) == FALSE) {
+                ++rej_drv;
+                continue;
+            }
+
+            // GTA VI v1.0.2.1: IS_ENTITY_A_MISSION_ENTITY is TRUE for all ambient cars; allow pop 1..6 (7=mission, 8=delivery/scene).
+            const uint32_t pop = static_cast<uint32_t>(ENTITY::GET_ENTITY_POPULATION_TYPE(v));
+            if (!is_allowed_parked_pop_type(pop)) {
+                if (rej_pop == 0) sample_pop = pop;
+                ++rej_pop;
+                continue;
+            }
+
+            const float spd = ENTITY::GET_ENTITY_SPEED(v);
+            if (spd >= 0.5f) {
+                if (rej_spd == 0) sample_spd = spd;
+                ++rej_spd;
+                continue;
+            }
+
+            if (VEHICLE::IS_VEHICLE_SEAT_FREE(v, -1) == FALSE) {
+                ++rej_seat;
+                continue;
+            }
+
+            const int pass = VEHICLE::GET_VEHICLE_NUMBER_OF_PASSENGERS(v);
+            if (pass != 0) {
+                if (rej_pass == 0) sample_pass = pass;
+                ++rej_pass;
+                continue;
+            }
+
+            const uint64_t model = get_entity_model64(v);
+            if (is_model_boat64(model)) {
+                ++rej_boat;
+                continue;
+            }
+            if (is_model_train64(model)) {
+                ++rej_train;
+                continue;
+            }
+
+            out.push_back(ParkedSpotCandidate{ref, pos, ENTITY::GET_ENTITY_HEADING(v)});
+        }
+    }
+
+    char msg[192] = {};
+    std::snprintf(
+        msg, sizeof(msg),
+        "ParkedScan: pool=%d in_range=%d z=%d(sample=%.1f) drv=%d pop=%d(sample=%u) spd=%d(sample=%.1f) seat=%d pass=%d(sample=%d) boat=%d train=%d kept=%zu",
+        pool, in_range, rej_z, sample_dz, rej_drv, rej_pop, sample_pop, rej_spd, sample_spd, rej_seat, rej_pass, sample_pass, rej_boat, rej_train, out.size());
+    diag_.log(LogLevel::Info, 0.0, msg);
+    return out;
+}
+
+bool ViceHookNativeAdapter::delete_ambient_vehicle(const EntityRef& vehicle) {
+    if (!vehicle.valid()) return false;
+    Entity e = to_vh(vehicle);
+    if (!ENTITY::DOES_ENTITY_EXIST(e)) return true;
+    ENTITY::SET_ENTITY_AS_MISSION_ENTITY(e, TRUE, TRUE);
+    Entity ref = e;
+    VEHICLE::DELETE_VEHICLE(reinterpret_cast<Any>(&ref));
+    if (!ref.valid() || !ENTITY::DOES_ENTITY_EXIST(e)) return true;
+    ref = e;
+    ENTITY::DELETE_ENTITY(reinterpret_cast<Any>(&ref));
+    return !ref.valid() || !ENTITY::DOES_ENTITY_EXIST(e);
+}
+
 bool ViceHookNativeAdapter::is_story_lead(const EntityRef& ped) {
     // [PENDING PHASE 1 LIVE TRACE] Extend with verified Jason/Lucia 64-bit model keys.
     const Entity me = PLAYER::PLAYER_PED_ID();
@@ -316,7 +465,7 @@ ModelKey ViceHookNativeAdapter::resolve_model_key(const char* name) {
 
 void ViceHookNativeAdapter::set_entity_coords_heading(const EntityRef& e, const Vec3& pos, float heading_rad) {
     if (!e.valid()) return;
-    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(to_vh(e), to_vh_vec(pos), FALSE, FALSE, FALSE, 0.0f);
+    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(to_vh(e), to_vh_vec(pos), FALSE, FALSE, FALSE, -1.0f);
     ENTITY::SET_ENTITY_HEADING(to_vh(e), heading_rad);
 }
 

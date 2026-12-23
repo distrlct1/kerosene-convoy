@@ -20,6 +20,7 @@ public:
     void configure_vehicle_catalog(const std::string& addon_data_dir);
 
     PlayerSnapshot query_player() override;
+    bool is_screen_faded_or_switching() const override;
     bool entity_exists(const EntityRef& e) override;
     bool entity_is_dead(const EntityRef& e) override;
     Vec3 get_entity_coords(const EntityRef& e) override;
@@ -36,8 +37,12 @@ public:
     bool add_vehicle_part(const EntityRef& veh, uint32_t part_id) override;
     bool remove_vehicle_part(const EntityRef& veh, uint32_t part_id) override;
     bool find_safe_ground_near(const Vec3& near_pos, float max_radius_m, Vec3& out_pos, float& out_heading_rad) override;
+    bool get_ground_z_at(const Vec3& pos, float& out_z) override;
     bool get_aimed_entity(EntityRef& out_target) override;
     bool find_closest_vehicle(float max_dist_m, const std::vector<EntityRef>& exclude, EntityRef& out_vehicle) override;
+    std::vector<ParkedSpotCandidate> find_parked_ambient_vehicles(
+        const Vec3& center, float min_dist_m, float max_dist_m, const std::vector<EntityRef>& exclude) override;
+    bool delete_ambient_vehicle(const EntityRef& vehicle) override;
     bool is_story_lead(const EntityRef& ped) override;
     bool is_protected_npc(const EntityRef& ped) override;
     std::vector<EntityRef> find_hostile_threats(const Vec3& center, float radius_m) override;

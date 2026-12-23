@@ -48,6 +48,20 @@ struct Phase1Constants {
     uint32_t task_hash_vehicle_follow = 0u;
 };
 
+struct ParkedSpotCandidate {
+    EntityRef vehicle;
+    Vec3 position;
+    float heading_rad = 0.0f;
+};
+
+// GTA VI v1.0.2.1 population filter for ambient parked cars (7 = mission, 8 = delivery/scene).
+constexpr bool is_allowed_parked_pop_type(uint32_t pop) noexcept {
+    return pop >= 1u && pop <= 6u;
+}
+
+// Maximum vertical delta (m) for same-level parked-car scan and lot clustering.
+constexpr float kMaxSameLevelDeltaZM = 2.5f;
+
 struct PlayerSnapshot {
     bool valid = false;
     bool alive = false;
@@ -70,6 +84,7 @@ public:
 
     // Player & world queries
     virtual PlayerSnapshot query_player() = 0;
+    virtual bool is_screen_faded_or_switching() const { return false; }
     virtual bool entity_exists(const EntityRef& e) = 0;
     virtual bool entity_is_dead(const EntityRef& e) = 0;
     virtual Vec3 get_entity_coords(const EntityRef& e) = 0;
@@ -87,8 +102,12 @@ public:
     virtual bool add_vehicle_part(const EntityRef& veh, uint32_t part_id) = 0;
     virtual bool remove_vehicle_part(const EntityRef& veh, uint32_t part_id) = 0;
     virtual bool find_safe_ground_near(const Vec3& near_pos, float max_radius_m, Vec3& out_pos, float& out_heading_rad) = 0;
+    virtual bool get_ground_z_at(const Vec3& pos, float& out_z) = 0;
     virtual bool get_aimed_entity(EntityRef& out_target) = 0;
     virtual bool find_closest_vehicle(float max_dist_m, const std::vector<EntityRef>& exclude, EntityRef& out_vehicle) = 0;
+    virtual std::vector<ParkedSpotCandidate> find_parked_ambient_vehicles(
+        const Vec3& center, float min_dist_m, float max_dist_m, const std::vector<EntityRef>& exclude) = 0;
+    virtual bool delete_ambient_vehicle(const EntityRef& vehicle) = 0;
     virtual bool is_story_lead(const EntityRef& ped) = 0;
     virtual bool is_protected_npc(const EntityRef& ped) = 0;
     virtual std::vector<EntityRef> find_hostile_threats(const Vec3& center, float radius_m) = 0;

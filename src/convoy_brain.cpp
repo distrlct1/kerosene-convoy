@@ -2,12 +2,15 @@
 #include "convoy_math.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace convoy {
 namespace {
 
-constexpr double kTaskRefreshIntervalS = 0.20; // ~5 Hz round-robin per unit (non-driving tasks)
-constexpr double kLoadStabilizeDelayS  = 2.0;  // Avoid save-load crash regression
+constexpr double kTaskRefreshIntervalS   = 0.20; // ~5 Hz round-robin per unit (non-driving tasks)
+constexpr double kLoadStabilizeDelayS    = 2.0;  // Avoid save-load crash regression
+constexpr double kPostFadeSettleDelayS   = 1.5;  // Let GTA VI finish respawn placement after fade-in
+constexpr float  kFadeRelocateThresholdM = 50.0f; // Min displacement across fade to treat as Busted/respawn
 
 } // namespace
 
@@ -46,6 +49,13 @@ void ConvoyBrain::deploy_all(double now_s) {
 
 void ConvoyBrain::dismiss_all(double now_s) {
     player_down_stopped_ = false;
+    player_down_had_active_units_ = false;
+    respawn_parked_hold_ = false;
+    fade_stopped_ = false;
+    has_last_valid_player_pos_ = false;
+    has_pre_fade_pos_ = false;
+    post_fade_settle_after_s_ = 0.0;
+    pending_fade_regroup_check_ = false;
     driving_.clear_pack_order();
     combat_.clear_marked_target();
     fleet_.dismiss_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
@@ -56,6 +66,13 @@ void ConvoyBrain::dismiss_all(double now_s) {
 void ConvoyBrain::reset_all(double now_s) {
     fleet_holding_ = false;
     player_down_stopped_ = false;
+    player_down_had_active_units_ = false;
+    respawn_parked_hold_ = false;
+    fade_stopped_ = false;
+    has_last_valid_player_pos_ = false;
+    has_pre_fade_pos_ = false;
+    post_fade_settle_after_s_ = 0.0;
+    pending_fade_regroup_check_ = false;
     driving_.clear_pack_order();
     combat_.clear_marked_target();
     fleet_.reset_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
@@ -64,6 +81,7 @@ void ConvoyBrain::reset_all(double now_s) {
 }
 
 void ConvoyBrain::emergency_regroup(double now_s) {
+    respawn_parked_hold_ = false;
     const PlayerSnapshot player = adapter_.query_player();
     if (!player.valid) return;
     for (auto& u : units_) {
@@ -73,6 +91,57 @@ void ConvoyBrain::emergency_regroup(double now_s) {
         transition(u, UnitState::CatchupWarp, now_s);
     }
     diag_.log(LogLevel::Info, now_s, "Emergency regroup ordered.");
+}
+
+bool ConvoyBrain::execute_grouped_regroup(
+    const PlayerSnapshot& player,
+    double now_s,
+    FleetManager::RegroupResult* out_result) {
+
+    if (!fleet_.is_deployed() || active_unit_count() <= 0) {
+        return false;
+    }
+
+    for (auto& u : units_) {
+        if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
+            continue;
+        }
+        driving_.stop_companion_chase(u, now_s);
+    }
+    driving_.clear_pack_order();
+
+    const FleetManager::RegroupResult r =
+        fleet_.regroup_surviving_units_near(units_, player.position, player.heading_rad, 7.5f);
+    if (out_result) *out_result = r;
+
+    if (r.moved_count > 0) {
+        fleet_holding_ = true;
+        for (auto& u : units_) {
+            if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
+                continue;
+            }
+            u.is_holding_stay = true;
+        }
+        respawn_parked_hold_ = true;
+    }
+    return true;
+}
+
+std::string ConvoyBrain::trigger_regroup_now() {
+    const PlayerSnapshot player = adapter_.query_player();
+    if (!player.valid) {
+        return "Player unavailable.";
+    }
+    FleetManager::RegroupResult r{};
+    if (!execute_grouped_regroup(player, last_now_s_, &r)) {
+        return "No active fleet cars to regroup.";
+    }
+    char msg[128] = {};
+    std::snprintf(
+        msg, sizeof(msg),
+        "Test regroup: replaced %d/%d (found %d, fallback %d, skipped %d).",
+        r.replaced_count, r.total_active_count, r.found_count, r.fallback_count, r.skipped_delete_count);
+    return std::string(msg);
 }
 
 int ConvoyBrain::expand_fleet_slots(int add_count) {
@@ -101,6 +170,7 @@ AdoptResult ConvoyBrain::adopt_closest_vehicle(double now_s, int* out_slot_index
 }
 
 void ConvoyBrain::set_fleet_hold(bool hold) {
+    respawn_parked_hold_ = false;
     fleet_holding_ = hold;
     for (auto& u : units_) {
         if (u.state == UnitState::Unspawned || u.state == UnitState::Faulted) continue;
@@ -153,6 +223,7 @@ RoePosture ConvoyBrain::cycle_roe() {
 }
 
 void ConvoyBrain::order_stay_follow_toggle() {
+    respawn_parked_hold_ = false;
     combat_.order_stay_follow_toggle(units_);
 }
 
@@ -207,11 +278,21 @@ bool ConvoyBrain::try_get_unit_marker_pos(int slot_index, Vec3& out_pos) const {
 void ConvoyBrain::tick(double dt_s, double now_s) {
     if (now_s > last_now_s_) last_now_s_ = now_s;
     fleet_.advance_clock(now_s);
-    if (now_s < stabilized_after_s_) return;
 
     const PlayerSnapshot player = adapter_.query_player();
-    if (!player.valid || !player.alive) {
-        if (!player_down_stopped_) {
+    const bool fading = adapter_.is_screen_faded_or_switching();
+
+    if (fading) {
+        if (!fade_stopped_) {
+            fade_stopped_ = true;
+            pending_fade_regroup_check_ = true;
+            if (has_last_valid_player_pos_) {
+                pre_fade_pos_ = last_valid_player_pos_;
+                has_pre_fade_pos_ = true;
+            } else if (player.valid) {
+                pre_fade_pos_ = player.position;
+                has_pre_fade_pos_ = true;
+            }
             for (auto& u : units_) {
                 if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
                     continue;
@@ -219,11 +300,78 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
                 driving_.stop_companion_chase(u, now_s);
             }
             driving_.clear_pack_order();
+        }
+        if (player.valid && !player.alive && !player_down_stopped_) {
+            player_down_had_active_units_ = (active_unit_count() > 0);
+            respawn_parked_hold_ = false;
             player_down_stopped_ = true;
         }
         return;
     }
-    player_down_stopped_ = false;
+
+    if (fade_stopped_) {
+        fade_stopped_ = false;
+        post_fade_settle_after_s_ = now_s + kPostFadeSettleDelayS;
+    }
+
+    if (!player.valid || !player.alive) {
+        if (!player_down_stopped_) {
+            int active_cnt = 0;
+            for (auto& u : units_) {
+                if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
+                    continue;
+                }
+                ++active_cnt;
+                driving_.stop_companion_chase(u, now_s);
+            }
+            driving_.clear_pack_order();
+            player_down_had_active_units_ = (active_cnt > 0);
+            respawn_parked_hold_ = false;
+            player_down_stopped_ = true;
+        }
+        return;
+    }
+
+    if (now_s < stabilized_after_s_ || now_s < post_fade_settle_after_s_) return;
+
+    last_valid_player_pos_ = player.position;
+    has_last_valid_player_pos_ = true;
+
+    const bool wasted_regroup = player_down_stopped_;
+    const bool fade_relocated =
+        pending_fade_regroup_check_ && has_pre_fade_pos_ &&
+        distance_2d(player.position, pre_fade_pos_) >= kFadeRelocateThresholdM;
+    const bool had_active_on_down = player_down_had_active_units_;
+
+    if (player_down_stopped_ || pending_fade_regroup_check_) {
+        player_down_stopped_ = false;
+        player_down_had_active_units_ = false;
+        pending_fade_regroup_check_ = false;
+        has_pre_fade_pos_ = false;
+    }
+
+    if (wasted_regroup || fade_relocated) {
+        const bool should_regroup = fleet_.is_deployed() &&
+            (wasted_regroup ? had_active_on_down : (active_unit_count() > 0));
+        if (should_regroup) {
+            FleetManager::RegroupResult r{};
+            if (execute_grouped_regroup(player, now_s, &r) && r.moved_count > 0) {
+                char msg[96] = {};
+                if (r.moved_count == r.total_active_count) {
+                    std::snprintf(msg, sizeof(msg),
+                        "Regrouped %d car%s nearby. Drive off to roll (or press Follow).",
+                        r.moved_count, r.moved_count == 1 ? "" : "s");
+                } else {
+                    std::snprintf(msg, sizeof(msg),
+                        "Fleet regrouped nearby (%d/%d). Drive off to roll (or press Follow).",
+                        r.moved_count, r.total_active_count);
+                }
+                fleet_.notify_user(msg);
+            }
+        }
+    } else if (respawn_parked_hold_ && player.in_vehicle && player.is_driver && player.speed_mps >= 1.5f) {
+        set_fleet_hold(false);
+    }
 
     // 1. Advance async spawn queue (frame-sliced, max 2/frame)
     spawner_.tick(adapter_, now_s, [this, now_s](const SpawnResult& res) {
