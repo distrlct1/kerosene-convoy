@@ -21,7 +21,7 @@ Current version: v0.0.1.
 - Single test: `build\selftest.exe` (offline unit suite; no per-file runner exists yet)
 - Lint: None configured (MSVC `/W3` runs during build)
 - Typecheck: `cmd /c build.bat` (MSVC C++17 compilation)
-- Full suite: `cmd /c build.bat ; build\selftest.exe ; dumpbin /nologo /exports build\ConvoyEscort.asi`
+- Full suite: `powershell -ExecutionPolicy Bypass -File scripts\verify.ps1` (runs UI boundary check, build, `build\selftest.exe`, and 4 Kerosene export checks in one pass)
 
 ## Verb Dictionary (ASD-STE100)
 Write all code comments, `/docs/` edits, and handoffs in Simplified Technical English.

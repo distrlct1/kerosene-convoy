@@ -26,7 +26,7 @@ extern "C" {
 }
 ```
 
-### Notable Differences from `spec.md` Conceptual Sketch
+### Notable Differences from Initial Conceptual Sketch
 - `kerosene_addon_info` returns `int32_t` (`KEROSENE_OK`), **not** `void`.
 - `KeroseneAddonInfoV1` uses fixed `char[]` arrays (`id[65]`, `name[97]`, `version[33]`) plus `size`, `abi_major`, `abi_minor`, `flags` — **not** `const char*` pointers.
 - `kerosene_addon_shutdown` takes `(void)`.
