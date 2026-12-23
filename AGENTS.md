@@ -46,8 +46,12 @@ Write all code comments, `/docs/` edits, and handoffs in Simplified Technical En
 - NEVER refactor code outside the requested task.
 - Cap fix-retry loops at 3 attempts. If still failing, Stop and report the root error.
 - Stop after completing the requested task.
-- Two-lane git rule: On green `scripts\verify.ps1`, auto-commit and push to the working feature branch; never auto-merge into `main` without explicit user approval.
 - Keep one cohesive job per file; UI files (`ui_menu`, `hud_widgets`, `order_input`, `ui_strings`) must handle UI only via `ConvoyController` (zero natives, INI I/O, or `EntityRef`).
+
+## Two-Lane Execution & Git Rule
+- **Auto-Run Lane (default)**: Read internally -> Update files -> Run `scripts\verify.ps1` -> deploy only if `src/` changed -> commit and push to the working feature branch on green.
+- **Audit-First Lane (read-only exceptions)**: Use for unverified APIs/natives, real product forks, or unknown bugs.
+- **Main branch guard**: Never auto-merge into `main` without explicit user approval.
 
 ## Harness Gate (Before Reporting Done)
 1. Run `build\selftest.exe` after EVERY build (wired into `build.bat`). No build or fix is done until tests pass.
