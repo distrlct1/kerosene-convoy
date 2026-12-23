@@ -57,6 +57,7 @@ void ConvoyBrain::dismiss_all(double now_s) {
     post_fade_settle_after_s_ = 0.0;
     pending_fade_regroup_check_ = false;
     driving_.clear_pack_order();
+    driving_.reset_traffic_mood();
     combat_.clear_marked_target();
     fleet_.dismiss_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
         transition(u, next, t);
@@ -74,6 +75,7 @@ void ConvoyBrain::reset_all(double now_s) {
     post_fade_settle_after_s_ = 0.0;
     pending_fade_regroup_check_ = false;
     driving_.clear_pack_order();
+    driving_.reset_traffic_mood();
     combat_.clear_marked_target();
     fleet_.reset_all(units_, now_s, [this](ConvoyUnit& u, UnitState next, double t) {
         transition(u, next, t);
@@ -109,6 +111,7 @@ bool ConvoyBrain::execute_grouped_regroup(
         driving_.stop_companion_chase(u, now_s);
     }
     driving_.clear_pack_order();
+    driving_.reset_traffic_mood();
 
     const FleetManager::RegroupResult r =
         fleet_.regroup_surviving_units_near(units_, player.position, player.heading_rad, 7.5f);
@@ -172,6 +175,9 @@ AdoptResult ConvoyBrain::adopt_closest_vehicle(double now_s, int* out_slot_index
 void ConvoyBrain::set_fleet_hold(bool hold) {
     respawn_parked_hold_ = false;
     fleet_holding_ = hold;
+    if (hold) {
+        driving_.reset_traffic_mood();
+    }
     for (auto& u : units_) {
         if (u.state == UnitState::Unspawned || u.state == UnitState::Faulted) continue;
         u.is_holding_stay = hold;
@@ -259,6 +265,7 @@ void ConvoyBrain::set_trace_enabled(bool enabled) {
 void ConvoyBrain::on_load_or_respawn(double now_s) {
     last_save_or_load_s_ = now_s;
     stabilized_after_s_ = now_s + kLoadStabilizeDelayS;
+    driving_.reset_traffic_mood();
 }
 
 bool ConvoyBrain::try_get_unit_marker_pos(int slot_index, Vec3& out_pos) const {
@@ -300,6 +307,7 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
                 driving_.stop_companion_chase(u, now_s);
             }
             driving_.clear_pack_order();
+            driving_.reset_traffic_mood();
         }
         if (player.valid && !player.alive && !player_down_stopped_) {
             player_down_had_active_units_ = (active_unit_count() > 0);
@@ -325,6 +333,7 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
                 driving_.stop_companion_chase(u, now_s);
             }
             driving_.clear_pack_order();
+            driving_.reset_traffic_mood();
             player_down_had_active_units_ = (active_cnt > 0);
             respawn_parked_hold_ = false;
             player_down_stopped_ = true;
@@ -385,6 +394,7 @@ void ConvoyBrain::tick(double dt_s, double now_s) {
     if (!fleet_.is_deployed()) return;
 
     driving_.update_pack_order(player, units_, now_s);
+    driving_.update_traffic_mood(player, units_, dt_s, now_s, &diag_);
 
     // 2. Round-robin tick one active unit per frame to stay well inside 5 ms Kerosene callback budget
     const int cap = static_cast<int>(units_.size());

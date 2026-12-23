@@ -56,12 +56,17 @@ struct ConvoyUnit {
     Vec3 active_waypoint_dest{};
     int active_waypoint_pace = 0;
     float last_sent_speed_mps = -1.0f;
+    float last_sent_pursuit_dist_m = -1.0f;
     double last_speed_update_s = -10.0;
     bool driver_profile_dirty = true;
     bool pending_vehicle_spawn = false;
     int pending_crew_spawns = 0;
     bool catchup_vehicle_requested = false;
     bool is_holding_stay = false;
+    bool standstill_pullup_active = false;
+    int standstill_pullup_count = 0;
+    double last_standstill_pullup_s = -100.0;
+    Vec3 last_pullup_leader_pos{};
 
     // HUD telemetry
     float distance_to_leader_m = 0.0f;

@@ -14,8 +14,31 @@ constexpr float  kStuckDispThresholdM    = 1.5f;
 constexpr float  kPackSwapMinSpeedMps    = 5.0f;
 constexpr float  kPackSwapLeadMarginM    = 6.0f;
 constexpr double kPackSwapCooldownS      = 1.5;
-constexpr float  kRacingOffSpeedMps      = 4.0f;
-constexpr float  kRacingOnSpeedMps       = 7.0f;
+
+// Phase 4: Standstill gap and auto-switching Calm / Cut-Up traffic mood constants.
+constexpr double kMaxClampedDtS               = 0.25;
+constexpr float  kStandstillEnterSpeedMps     = 1.0f;
+constexpr double kStandstillEnterDelayS       = 0.5;
+constexpr float  kStandstillExitSpeedMps      = 1.5f;
+constexpr float  kStandstillPursuitDistM      = 2.0f;
+constexpr float  kStandstillPullupMinDistM    = 7.0f;
+constexpr float  kStandstillPullupMaxDistM    = 45.0f;
+constexpr float  kStandstillPullupMaxUnitSpd  = 4.0f;
+constexpr float  kStandstillPullupTargetGapM  = 6.0f;
+constexpr float  kStandstillPullupCruiseMps   = 6.0f;
+constexpr float  kStandstillPullupStopRadiusM = 0.5f;
+constexpr uint32_t kStandstillPullupDriveStyle = 0x104087u;
+constexpr float  kStandstillPullupLeaderShiftM = 2.5f;
+constexpr double kStandstillPullupCooldownS   = 1.5;
+constexpr int    kStandstillPullupMaxPerStop  = 3;
+constexpr float  kCutUpTightenM               = 2.0f;
+constexpr float  kCutUpMinPursuitDistM        = 4.0f;
+constexpr float  kCutUpHighSpeedMps           = 20.0f;
+constexpr float  kCutUpWeaveMinSpeedMps       = 10.0f;
+constexpr float  kCutUpWeaveYawRateRadS       = 0.25f;
+constexpr double kCutUpWeaveWindowS           = 2.5;
+constexpr float  kCalmReturnMaxSpeedMps       = 14.0f;
+constexpr double kCalmReturnDwellS            = 3.0;
 
 } // namespace
 
@@ -32,8 +55,210 @@ void DrivingController::reset_drive_tracking(ConvoyUnit& u, double now_s) noexce
     u.active_waypoint_dest = Vec3{};
     u.active_waypoint_pace = 0;
     u.last_sent_speed_mps = -1.0f;
+    u.last_sent_pursuit_dist_m = -1.0f;
+    u.standstill_pullup_active = false;
+    u.standstill_pullup_count = 0;
+    u.last_standstill_pullup_s = -100.0;
+    u.last_pullup_leader_pos = Vec3{};
     u.last_speed_update_s = now_s - 10.0;
     u.driver_profile_dirty = true;
+}
+
+void DrivingController::reset_traffic_mood() noexcept {
+    traffic_mood_ = TrafficMood::Calm;
+    standstill_active_ = false;
+    standstill_timer_s_ = 0.0;
+    calm_dwell_timer_s_ = 0.0;
+    has_prev_player_heading_ = false;
+    prev_player_heading_rad_ = 0.0f;
+    last_weave_yaw_sign_ = 0;
+    last_weave_yaw_time_s_ = -100.0;
+    last_weave_reversal_s_ = -100.0;
+}
+
+float DrivingController::active_extra_gap_m() const noexcept {
+    if (config_.min_distance_m <= 0.0f) return 0.0f;
+    return effective_companion_chase_distance_m() - config_.min_distance_m;
+}
+
+float DrivingController::effective_companion_chase_distance_m() const noexcept {
+    if (config_.min_distance_m <= 0.0f) return 0.0f;
+    if (standstill_active_) {
+        return std::min(config_.min_distance_m, kStandstillPursuitDistM);
+    }
+    if (traffic_mood_ == TrafficMood::CutUp) {
+        return std::min(config_.min_distance_m, std::max(kCutUpMinPursuitDistM, config_.min_distance_m - kCutUpTightenM));
+    }
+    return config_.min_distance_m;
+}
+
+void DrivingController::update_traffic_mood(
+    const PlayerSnapshot& player,
+    std::vector<ConvoyUnit>& units,
+    double dt_s,
+    double now_s,
+    Diagnostics* /*diag*/) {
+
+    if (!player.valid || !player.alive || !player.in_vehicle) {
+        for (auto& u : units) {
+            u.standstill_pullup_active = false;
+            u.standstill_pullup_count = 0;
+            u.last_standstill_pullup_s = -100.0;
+            u.last_pullup_leader_pos = Vec3{};
+        }
+        reset_traffic_mood();
+        return;
+    }
+    if (dt_s <= 0.0) {
+        return;
+    }
+    const double clamped_dt = std::min(dt_s, kMaxClampedDtS);
+
+    const TrafficMood prev_mood = traffic_mood_;
+    const bool prev_standstill = standstill_active_;
+
+    // Heading-delta weaving detector using wrapped deltas across +-pi.
+    if (has_prev_player_heading_) {
+        const float d_heading = normalize_rad(player.heading_rad - prev_player_heading_rad_);
+        const float yaw_rate = d_heading / static_cast<float>(clamped_dt);
+        if (player.speed_mps >= kCutUpWeaveMinSpeedMps && std::fabs(yaw_rate) >= kCutUpWeaveYawRateRadS) {
+            const int sign = (yaw_rate > 0.0f) ? 1 : -1;
+            if (last_weave_yaw_sign_ != 0 &&
+                sign != last_weave_yaw_sign_ &&
+                (now_s - last_weave_yaw_time_s_) <= kCutUpWeaveWindowS) {
+                last_weave_reversal_s_ = now_s;
+            }
+            last_weave_yaw_sign_ = sign;
+            last_weave_yaw_time_s_ = now_s;
+        }
+    }
+    prev_player_heading_rad_ = player.heading_rad;
+    has_prev_player_heading_ = true;
+
+    // Standstill-gap FSM with hysteresis.
+    if (!standstill_active_) {
+        if (player.speed_mps < kStandstillEnterSpeedMps) {
+            standstill_timer_s_ += clamped_dt;
+            if (standstill_timer_s_ >= kStandstillEnterDelayS) {
+                standstill_active_ = true;
+            }
+        } else {
+            standstill_timer_s_ = 0.0;
+        }
+    } else if (player.speed_mps >= kStandstillExitSpeedMps) {
+        standstill_active_ = false;
+        standstill_timer_s_ = 0.0;
+    }
+
+    // Auto Calm / Cut-Up mood FSM.
+    const bool recent_weave = (now_s - last_weave_reversal_s_) <= kCutUpWeaveWindowS;
+    if (traffic_mood_ == TrafficMood::Calm) {
+        if (!standstill_active_ &&
+            (player.speed_mps >= kCutUpHighSpeedMps ||
+             (player.speed_mps >= kCutUpWeaveMinSpeedMps && recent_weave))) {
+            traffic_mood_ = TrafficMood::CutUp;
+            calm_dwell_timer_s_ = 0.0;
+        }
+    } else {
+        if (player.speed_mps <= kCalmReturnMaxSpeedMps && !recent_weave) {
+            calm_dwell_timer_s_ += clamped_dt;
+            if (calm_dwell_timer_s_ >= kCalmReturnDwellS) {
+                traffic_mood_ = TrafficMood::Calm;
+                calm_dwell_timer_s_ = 0.0;
+            }
+        } else {
+            calm_dwell_timer_s_ = 0.0;
+        }
+    }
+
+    if (traffic_mood_ != prev_mood || standstill_active_ != prev_standstill) {
+        if (standstill_active_ != prev_standstill) {
+            if (standstill_active_) {
+                for (auto& u : units) {
+                    u.standstill_pullup_active = false;
+                    u.standstill_pullup_count = 0;
+                    u.last_standstill_pullup_s = -100.0;
+                    u.last_pullup_leader_pos = Vec3{};
+                }
+            } else {
+                for (auto& u : units) {
+                    const bool had_pullup = u.standstill_pullup_active;
+                    u.standstill_pullup_active = false;
+                    u.standstill_pullup_count = 0;
+                    u.last_standstill_pullup_s = -100.0;
+                    u.last_pullup_leader_pos = Vec3{};
+                    if (had_pullup && u.state == UnitState::Escorting && !u.is_holding_stay &&
+                        u.vehicle.valid() && u.crew[0].valid()) {
+                        u.last_sent_pursuit_dist_m = -1.0f;
+                        refresh_vehicle_escort(u, player, units, now_s);
+                    }
+                }
+            }
+        }
+        update_companion_chase_distance(units);
+        const bool want_racing = (!standstill_active_ && traffic_mood_ == TrafficMood::CutUp);
+        for (auto& u : units) {
+            if (u.state == UnitState::Escorting && !u.is_holding_stay &&
+                u.active_drive_kind == ActiveDriveKind::CompanionChase &&
+                u.vehicle.valid() && u.veh_racing_applied != want_racing) {
+                adapter_.set_vehicle_is_racing(u.vehicle, want_racing);
+                u.veh_racing_applied = want_racing;
+            }
+        }
+    }
+
+    // Standstill pull-up via verified TASK_VEHICLE_DRIVE_TO_COORD (0x104087u) to bypass Clip A ~13 m floor.
+    if (standstill_active_) {
+        const int cap = static_cast<int>(units.size());
+        Vec3 prev_pos = player.position;
+        for (size_t rank = 0; rank < pack_order_.size(); ++rank) {
+            const int slot = pack_order_[rank];
+            if (slot < 0 || slot >= cap) continue;
+            ConvoyUnit& u = units[slot];
+            if (u.state != UnitState::Escorting || u.is_holding_stay || !u.vehicle.valid() || !u.crew[0].valid() ||
+                (u.active_drive_kind != ActiveDriveKind::CompanionChase && !u.standstill_pullup_active)) {
+                continue;
+            }
+            const Vec3 u_pos = adapter_.get_entity_coords(u.vehicle);
+            const float u_spd = adapter_.get_entity_speed_mps(u.vehicle);
+            const float dist_3d = distance_3d(u_pos, prev_pos);
+            if (dist_3d > kStandstillPullupMinDistM &&
+                dist_3d < kStandstillPullupMaxDistM &&
+                u_spd < kStandstillPullupMaxUnitSpd &&
+                u.standstill_pullup_count < kStandstillPullupMaxPerStop) {
+                const bool need_first = !u.standstill_pullup_active;
+                const bool need_refresh =
+                    u.standstill_pullup_active &&
+                    (now_s - u.last_standstill_pullup_s) >= kStandstillPullupCooldownS &&
+                    distance_3d(prev_pos, u.last_pullup_leader_pos) >= kStandstillPullupLeaderShiftM;
+                if (need_first || need_refresh) {
+                    const float dx = prev_pos.x - u_pos.x;
+                    const float dy = prev_pos.y - u_pos.y;
+                    const float d2d = std::sqrt(dx * dx + dy * dy);
+                    if (d2d > kStandstillPullupTargetGapM) {
+                        const Vec3 target{
+                            prev_pos.x - (dx / d2d) * kStandstillPullupTargetGapM,
+                            prev_pos.y - (dy / d2d) * kStandstillPullupTargetGapM,
+                            prev_pos.z};
+                        adapter_.task_vehicle_drive_to_coord(
+                            u.crew[0], u.vehicle, target,
+                            kStandstillPullupCruiseMps, kStandstillPullupDriveStyle, kStandstillPullupStopRadiusM);
+                        if (u.veh_racing_applied) {
+                            adapter_.set_vehicle_is_racing(u.vehicle, false);
+                            u.veh_racing_applied = false;
+                        }
+                        u.active_drive_kind = ActiveDriveKind::DriveToCoord;
+                        u.standstill_pullup_active = true;
+                        ++u.standstill_pullup_count;
+                        u.last_standstill_pullup_s = now_s;
+                        u.last_pullup_leader_pos = prev_pos;
+                        u.last_sent_pursuit_dist_m = -1.0f;
+                    }
+                }
+            }
+            prev_pos = u_pos;
+        }
+    }
 }
 
 void DrivingController::clear_pack_order() noexcept {
@@ -222,11 +447,14 @@ void DrivingController::stop_companion_chase(ConvoyUnit& u, double now_s) {
 }
 
 void DrivingController::update_companion_chase_distance(std::vector<ConvoyUnit>& units) {
-    if (config_.min_distance_m <= 0.0f) return;
+    const float target_dist = effective_companion_chase_distance_m();
+    if (target_dist <= 0.0f) return;
     for (auto& u : units) {
         if (u.state == UnitState::Escorting && !u.is_holding_stay &&
-            u.active_drive_kind == ActiveDriveKind::CompanionChase && u.crew[0].valid()) {
-            adapter_.set_chase_ideal_pursuit_distance(u.crew[0], config_.min_distance_m);
+            u.active_drive_kind == ActiveDriveKind::CompanionChase && u.crew[0].valid() &&
+            std::fabs(target_dist - u.last_sent_pursuit_dist_m) > 0.01f) {
+            adapter_.set_chase_ideal_pursuit_distance(u.crew[0], target_dist);
+            u.last_sent_pursuit_dist_m = target_dist;
         }
     }
 }
@@ -257,6 +485,9 @@ void DrivingController::refresh_vehicle_escort(
 
     // Clip A Rockstar companion follow (single-file ped chaining; no cruise-speed polling).
     if (use_companion_chase) {
+        if (standstill_active_ && u.standstill_pullup_active) {
+            return;
+        }
         const EntityRef target_ped = resolve_follow_target_ped(u.slot_index, player, units);
         const uint32_t chase_flags = config_.chase_follow_flags;
         const float dist_to_target = (target_ped.valid() && target_ped != player.ped)
@@ -269,9 +500,11 @@ void DrivingController::refresh_vehicle_escort(
             (u.active_drive_style != chase_flags) ||
             ((u.active_drive_kind == ActiveDriveKind::CompanionChase) && is_drive_task_ended(u));
 
+        const float target_dist = effective_companion_chase_distance_m();
         if (need_dispatch) {
             adapter_.task_vehicle_companion_follow(
-                driver, u.vehicle, target_ped, chase_flags, config_.min_distance_m);
+                driver, u.vehicle, target_ped, chase_flags, target_dist);
+            u.last_sent_pursuit_dist_m = target_dist;
             u.veh_racing_applied = true;
             u.active_drive_kind = ActiveDriveKind::CompanionChase;
             u.active_drive_target = target_ped;
@@ -285,12 +518,14 @@ void DrivingController::refresh_vehicle_escort(
                                    "dispatch_companion_chase");
             }
         }
-        if (player.speed_mps < kRacingOffSpeedMps && u.veh_racing_applied) {
-            adapter_.set_vehicle_is_racing(u.vehicle, false);
-            u.veh_racing_applied = false;
-        } else if (player.speed_mps >= kRacingOnSpeedMps && !u.veh_racing_applied) {
-            adapter_.set_vehicle_is_racing(u.vehicle, true);
-            u.veh_racing_applied = true;
+        const bool want_racing = (!standstill_active_ && traffic_mood_ == TrafficMood::CutUp);
+        if (u.veh_racing_applied != want_racing) {
+            adapter_.set_vehicle_is_racing(u.vehicle, want_racing);
+            u.veh_racing_applied = want_racing;
+        }
+        if (target_dist > 0.0f && std::fabs(target_dist - u.last_sent_pursuit_dist_m) > 0.01f) {
+            adapter_.set_chase_ideal_pursuit_distance(driver, target_dist);
+            u.last_sent_pursuit_dist_m = target_dist;
         }
         return;
     }

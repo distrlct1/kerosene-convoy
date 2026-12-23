@@ -89,3 +89,4 @@ Generate a handoff when: (a) a milestone/version finishes, (b) context approache
 - Scope & non-goals: `/docs/projectbrief.md`
 - Stack, commands, env names: `/docs/techContext.md`
 - Past architectural decisions: `/docs/decisions/`
+- Phases 5-7 roadmap (Read only when planning or starting Phases 5-7): `/docs/roadmap_spec.md`

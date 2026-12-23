@@ -75,6 +75,8 @@ public:
     int active_guard_count() const noexcept;
     const std::vector<int>& pack_order() const noexcept { return driving_.pack_order(); }
     double last_pack_swap_s() const noexcept { return driving_.last_pack_swap_s(); }
+    TrafficMood traffic_mood() const noexcept { return driving_.traffic_mood(); }
+    bool is_standstill_active() const noexcept { return driving_.is_standstill_active(); }
 
     uint64_t spawn_canceled_cleanups() const noexcept { return spawner_.canceled_cleanup_count(); }
 

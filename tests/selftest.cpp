@@ -66,6 +66,7 @@ public:
     convoy::EntityRef story_lead;
     std::map<uint64_t, convoy::EntityRef> entity_veh;
     std::map<uint64_t, convoy::Vec3> entity_pos;
+    std::map<uint64_t, float> entity_speed;
     std::map<uint64_t, bool> exists;
     std::map<uint64_t, bool> dead;
     std::map<uint64_t, float> top_speed_mod;
@@ -102,6 +103,10 @@ public:
     int chase_ideal_dist_calls = 0;
     int follow_veh_calls = 0;
     int drive_to_coord_calls = 0;
+    convoy::Vec3 last_drive_to_coord_dest{};
+    float last_drive_to_coord_speed = 0.0f;
+    uint32_t last_drive_to_coord_style = 0u;
+    float last_drive_to_coord_stop_radius = 0.0f;
     int cruise_speed_calls = 0;
     int max_cruise_speed_calls = 0;
     int ability_calls = 0;
@@ -147,7 +152,10 @@ public:
     bool entity_is_dead(const convoy::EntityRef& e) override { return !e.valid() || dead[e.a]; }
     convoy::Vec3 get_entity_coords(const convoy::EntityRef& e) override { return entity_pos[e.a]; }
     float get_entity_heading_rad(const convoy::EntityRef&) override { return 0.0f; }
-    float get_entity_speed_mps(const convoy::EntityRef&) override { return 10.0f; }
+    float get_entity_speed_mps(const convoy::EntityRef& e) override {
+        auto it = entity_speed.find(e.a);
+        return (it != entity_speed.end()) ? it->second : 10.0f;
+    }
     convoy::ModelKey get_entity_model(const convoy::EntityRef&) override { return 0x1122334455667788ull; }
     convoy::EntityRef get_vehicle_ped_is_in(const convoy::EntityRef& ped) override { return entity_veh[ped.a]; }
     convoy::EntityRef get_ped_in_seat(const convoy::EntityRef&, int) override { return {}; }
@@ -318,9 +326,13 @@ public:
     }
     void task_vehicle_follow(const convoy::EntityRef&, const convoy::EntityRef&, const convoy::EntityRef&,
                              float, uint32_t, int) override { ++follow_veh_calls; }
-    void task_vehicle_drive_to_coord(const convoy::EntityRef&, const convoy::EntityRef&, const convoy::Vec3&,
-                                     float, uint32_t, float) override {
+    void task_vehicle_drive_to_coord(const convoy::EntityRef&, const convoy::EntityRef&, const convoy::Vec3& dest,
+                                     float speed_mps, uint32_t driving_style, float stop_radius_m) override {
         ++drive_to_coord_calls;
+        last_drive_to_coord_dest = dest;
+        last_drive_to_coord_speed = speed_mps;
+        last_drive_to_coord_style = driving_style;
+        last_drive_to_coord_stop_radius = stop_radius_m;
         call_log.emplace_back("task_vehicle_drive_to_coord");
     }
     void task_vehicle_companion_follow(const convoy::EntityRef& driver, const convoy::EntityRef& veh, const convoy::EntityRef& target_ped,
@@ -523,7 +535,7 @@ void test_fsm_lifecycle_and_hygiene() {
     adapter.player.in_vehicle = true;
     adapter.player.is_driver = true;
     adapter.player.position = {0, 0, 0};
-    adapter.player.speed_mps = 15.0f;
+    adapter.player.speed_mps = 22.0f;
     adapter.story_lead = {999, 0};
 
     convoy::Diagnostics diag(32, 0.0);
@@ -962,7 +974,7 @@ void test_driving_call_recorder() {
     adapter.player.in_vehicle = true;
     adapter.player.is_driver = true;
     adapter.player.position = {0.0f, 0.0f, 0.0f};
-    adapter.player.speed_mps = 15.0f;
+    adapter.player.speed_mps = 22.0f;
 
     Diagnostics diag(16, 0.0);
     ConvoyConfig cfg;
@@ -1049,7 +1061,7 @@ void test_single_file_driving_ai() {
     adapter.player.in_vehicle = true;
     adapter.player.is_driver = true;
     adapter.player.position = {0.0f, 0.0f, 0.0f};
-    adapter.player.speed_mps = 15.0f;
+    adapter.player.speed_mps = 22.0f;
 
     Diagnostics diag(16, 0.0);
     ConvoyConfig cfg;
@@ -1337,7 +1349,7 @@ void test_dismiss_hold_and_follow_distance() {
     adapter.player.in_vehicle = true;
     adapter.player.is_driver = true;
     adapter.player.position = {0.0f, 0.0f, 0.0f};
-    adapter.player.speed_mps = 15.0f;
+    adapter.player.speed_mps = 22.0f;
 
     Diagnostics diag(32, 0.0);
     ConvoyConfig cfg;
@@ -1373,7 +1385,7 @@ void test_dismiss_hold_and_follow_distance() {
     const int dist_calls_before = adapter.chase_ideal_dist_calls;
     controller.set_min_distance_m(22.0f);
     CHECK(adapter.chase_ideal_dist_calls == dist_calls_before + 1, "live Follow Distance updates active driver");
-    CHECK(near(adapter.last_chase_ideal_dist_by_driver[drv0], 22.0f), "live Follow Distance passes 22.0f");
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[drv0], 20.0f), "live Follow Distance tightens 22.0f -> 20.0f in Cut-Up");
     CHECK(adapter.companion_follow_calls == chase_before, "live Follow Distance does not restart TASK_VEHICLE_CHASE");
 
     // Bug 2a: Hold stops Clip A cleanly (ped + veh tasks cleared, racing reverted, drive kind reset to None)
@@ -1569,7 +1581,7 @@ void test_wasted_indestructible_and_racing_hysteresis() {
     adapter.player.is_driver = true;
     adapter.player.position = {0.0f, 100.0f, 0.0f};
     adapter.player.heading_rad = 0.0f;
-    adapter.player.speed_mps = 15.0f;
+    adapter.player.speed_mps = 22.0f;
 
     Diagnostics diag(16, 0.0);
     ConvoyConfig cfg;
@@ -1642,38 +1654,42 @@ void test_wasted_indestructible_and_racing_hysteresis() {
     CHECK(brain.remove_driver(0, now), "remove_driver slot 0 succeeds");
     CHECK(!adapter.indestructible[veh0.a] && adapter.exists[veh0.a], "remove_driver reverts indestructible and keeps car");
 
-    // C. Low-speed racing hysteresis on slot 1 (already Escorting at 15 m/s).
+    // C. Phase 4 mood-driven racing hysteresis on slot 1 (already Escorting at 22 m/s Cut-Up).
     for (int i = 0; i < 12; ++i) { now += 0.2; brain.tick(0.2, now); }
     CHECK(brain.unit(1).state == UnitState::Escorting, "slot 1 reaches Escorting");
-    CHECK(adapter.vehicle_racing[veh1.a], "slot 1 racing starts true at 15 m/s");
+    CHECK(adapter.vehicle_racing[veh1.a], "slot 1 racing starts true at 22 m/s (Cut-Up)");
     const int chase_before_hyst = adapter.companion_follow_calls;
 
     adapter.call_log.clear();
-    adapter.player.speed_mps = 3.5f;
-    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
-    CHECK(!adapter.vehicle_racing[veh1.a], "racing turns off below 4.0 m/s");
+    adapter.player.speed_mps = 14.0f;
+    // Stay below 3.0 s dwell first: racing must remain on.
+    for (int i = 0; i < 10; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.vehicle_racing[veh1.a], "racing stays on before 3.0 s Calm dwell");
+    // Complete 3.0 s dwell: flips to Calm and turns racing off once.
+    for (int i = 0; i < 6; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(!adapter.vehicle_racing[veh1.a], "racing turns off after 3.0 s Calm dwell at <= 14.0 m/s");
     CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_false") == 1, "racing off called once (no spam)");
     CHECK(adapter.companion_follow_calls == chase_before_hyst, "racing off does not restart TASK_VEHICLE_CHASE");
 
     adapter.call_log.clear();
-    adapter.player.speed_mps = 5.5f;
-    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
-    CHECK(!adapter.vehicle_racing[veh1.a], "racing stays off in 4.0..6.99 m/s band");
+    adapter.player.speed_mps = 16.0f;
+    for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(!adapter.vehicle_racing[veh1.a], "racing stays off in 14.0..19.99 m/s band");
     CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 0 &&
           count_call(adapter.call_log, "set_vehicle_is_racing_false") == 0, "no racing calls in hysteresis band");
     CHECK(adapter.companion_follow_calls == chase_before_hyst, "band keeps TASK_VEHICLE_CHASE unchanged");
 
     adapter.call_log.clear();
-    adapter.player.speed_mps = 7.0f;
+    adapter.player.speed_mps = 20.0f;
     for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
-    CHECK(adapter.vehicle_racing[veh1.a], "racing turns back on at >= 7.0 m/s");
+    CHECK(adapter.vehicle_racing[veh1.a], "racing turns back on at >= 20.0 m/s (Cut-Up)");
     CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 1, "racing on called once (no spam)");
     CHECK(adapter.companion_follow_calls == chase_before_hyst, "racing on does not restart TASK_VEHICLE_CHASE");
 
     adapter.call_log.clear();
-    adapter.player.speed_mps = 5.5f;
-    for (int i = 0; i < 2; ++i) { now += 0.2; brain.tick(0.2, now); }
-    CHECK(adapter.vehicle_racing[veh1.a], "racing stays on in 4.0..6.99 m/s band");
+    adapter.player.speed_mps = 16.0f;
+    for (int i = 0; i < 4; ++i) { now += 0.2; brain.tick(0.2, now); }
+    CHECK(adapter.vehicle_racing[veh1.a], "racing stays on in 14.0..19.99 m/s band");
     CHECK(count_call(adapter.call_log, "set_vehicle_is_racing_true") == 0 &&
           count_call(adapter.call_log, "set_vehicle_is_racing_false") == 0, "no racing spam returning to band");
 }
@@ -2801,6 +2817,245 @@ void test_busted_and_fade_regroup() {
     }
 }
 
+void test_phase4_standstill_gap_and_traffic_mood() {
+    using namespace convoy;
+
+    MockAdapter adapter;
+    adapter.player.valid = true;
+    adapter.player.alive = true;
+    adapter.player.ped = {1, 0};
+    adapter.player.vehicle = {2, 0};
+    adapter.player.in_vehicle = true;
+    adapter.player.is_driver = true;
+    adapter.player.position = {0.0f, 0.0f, 0.0f};
+    adapter.player.heading_rad = 0.0f;
+    adapter.player.speed_mps = 8.0f;
+
+    Diagnostics diag(32, 0.0);
+    ConvoyConfig cfg;
+    cfg.escort_vehicle_count = 1;
+    cfg.formation_preset = FormationPreset::ColumnTrail;
+    cfg.min_distance_m = 8.0f;
+    cfg.slots[0].crew_count = 1;
+
+    DrivingCallRecorder trace;
+    DrivingController dc(adapter, cfg, trace);
+
+    std::vector<ConvoyUnit> units(1);
+    units[0].slot_index = 0;
+    units[0].state = UnitState::Escorting;
+    units[0].vehicle = {100, 0};
+    units[0].crew[0] = {200, 0};
+    adapter.exists[100] = true;
+    adapter.exists[200] = true;
+
+    double now = 0.0;
+    // Initial Clip A dispatch in Calm: uses exact config_.min_distance_m (8.0 m), racing off.
+    dc.refresh_vehicle_escort(units[0], adapter.player, units, now);
+    const int initial_chase_calls = adapter.companion_follow_calls;
+    CHECK(dc.traffic_mood() == TrafficMood::Calm, "starts in Calm mood");
+    CHECK(near(dc.effective_companion_chase_distance_m(), 8.0f), "Calm uses exact min_distance_m (8.0 m)");
+    CHECK(!adapter.vehicle_racing[100], "Calm forces racing false");
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[200], 8.0f), "initial dispatch uses 8.0 m in Calm");
+
+    // 1. Standstill enter (< 1.0 m/s for >= 0.5 s), tight target (2.0 m), and exit (>= 2.5 m/s).
+    adapter.player.speed_mps = 0.5f;
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    CHECK(!dc.is_standstill_active(), "standstill not active before 0.5 s");
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    CHECK(dc.is_standstill_active(), "standstill activates at >= 0.5 s");
+    CHECK(near(dc.effective_companion_chase_distance_m(), 2.0f), "standstill tightens to 2.0 m (8 -> 2 m)");
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[200], 2.0f), "pursuit distance updated to 2.0 m");
+    CHECK(!adapter.vehicle_racing[100], "standstill forces racing false");
+
+    // Standstill target stays 2.0 m when min_distance_m > 2.0 m, and clamps to 1.0 m when min_distance_m = 1.0 m.
+    cfg.min_distance_m = 12.0f;
+    dc.update_companion_chase_distance(units);
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[200], 2.0f), "standstill tightens 12.0 m -> 2.0 m");
+    cfg.min_distance_m = 1.0f;
+    dc.update_companion_chase_distance(units);
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[200], 1.0f), "standstill clamps <= min_distance_m (1.0 m)");
+    cfg.min_distance_m = 8.0f;
+    dc.update_companion_chase_distance(units);
+
+    // Stay in standstill across 1.0..1.49 m/s hysteresis band; exit at >= 1.5 m/s.
+    adapter.player.speed_mps = 1.2f;
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    CHECK(dc.is_standstill_active(), "standstill holds in 1.0..1.49 m/s band");
+    adapter.player.speed_mps = 1.5f;
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    CHECK(!dc.is_standstill_active(), "standstill exits at >= 1.5 m/s");
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[200], 8.0f), "exit standstill restores Calm 8.0 m");
+
+    // 2. Steady 90-degree corner at 12.0 m/s does NOT trigger Cut-Up.
+    adapter.player.speed_mps = 12.0f;
+    for (int i = 0; i < 15; ++i) {
+        adapter.player.heading_rad = normalize_rad(adapter.player.heading_rad + 0.10f);
+        now += 0.2;
+        dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    }
+    CHECK(dc.traffic_mood() == TrafficMood::Calm, "steady 90-deg corner keeps Calm");
+
+    // 3. Left-right weaving reversal at >= 10.0 m/s triggers Cut-Up and tightens distance (8.0 -> 6.0 m).
+    adapter.player.heading_rad = normalize_rad(adapter.player.heading_rad + 0.08f); // +0.4 rad/s
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    adapter.player.heading_rad = normalize_rad(adapter.player.heading_rad - 0.08f); // -0.4 rad/s
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    CHECK(dc.traffic_mood() == TrafficMood::CutUp, "left-right weave reversal triggers Cut-Up");
+    CHECK(adapter.vehicle_racing[100], "Cut-Up sets racing true");
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[200], 6.0f), "Cut-Up tightens 8.0 m -> 6.0 m");
+
+    // Cut-Up floors at 4.0 m for min_distance_m=5.0 and never widens min_distance_m=1.0.
+    cfg.min_distance_m = 5.0f;
+    dc.update_companion_chase_distance(units);
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[200], 4.0f), "Cut-Up floors at 4.0 m when min_distance_m=5.0");
+    cfg.min_distance_m = 1.0f;
+    dc.update_companion_chase_distance(units);
+    CHECK(near(adapter.last_chase_ideal_dist_by_driver[200], 1.0f), "Cut-Up never widens min_distance_m=1.0");
+    cfg.min_distance_m = 8.0f;
+    dc.update_companion_chase_distance(units);
+
+    // 4. High speed triggers Cut-Up and 3.0 s dwell prevents rapid flipping near 14.0 m/s.
+    dc.reset_traffic_mood();
+    adapter.player.speed_mps = 22.0f;
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    CHECK(dc.traffic_mood() == TrafficMood::CutUp, "speed >= 20.0 m/s triggers Cut-Up");
+    adapter.player.speed_mps = 14.0f;
+    for (int i = 0; i < 14; ++i) { // 2.8 s
+        now += 0.2;
+        dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    }
+    CHECK(dc.traffic_mood() == TrafficMood::CutUp, "Cut-Up holds before 3.0 s dwell at 14.0 m/s");
+    now += 0.25; dc.update_traffic_mood(adapter.player, units, 0.25, now, &diag);
+    CHECK(dc.traffic_mood() == TrafficMood::Calm, "returns to Calm after >= 3.0 s dwell");
+
+    // 5. Heading wraparound (359 deg -> 1 deg) does NOT cause a false yaw spike.
+    adapter.player.speed_mps = 12.0f;
+    adapter.player.heading_rad = deg_to_rad(359.0f);
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    adapter.player.heading_rad = deg_to_rad(1.0f);
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    adapter.player.heading_rad = deg_to_rad(359.0f);
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    CHECK(dc.traffic_mood() == TrafficMood::Calm, "359->1 deg wraparound causes no false Cut-Up");
+
+    // 6. dt_s <= 0 ignored and large dt_s stall spike clamped to 0.25 s.
+    adapter.player.speed_mps = 0.0f;
+    now += 0.0; dc.update_traffic_mood(adapter.player, units, 0.0, now, &diag);
+    CHECK(!dc.is_standstill_active(), "dt_s == 0 ignored");
+    now += 5.0; dc.update_traffic_mood(adapter.player, units, 5.0, now, &diag);
+    CHECK(!dc.is_standstill_active(), "large dt_s=5.0 clamped to 0.25 s (< 0.5 s standstill delay)");
+    now += 0.25; dc.update_traffic_mood(adapter.player, units, 0.25, now, &diag);
+    CHECK(dc.is_standstill_active(), "second clamped 0.25 s reaches 0.5 s standstill threshold");
+
+    // 7. Full reset on player leaving vehicle.
+    adapter.player.in_vehicle = false;
+    now += 0.2; dc.update_traffic_mood(adapter.player, units, 0.2, now, &diag);
+    CHECK(!dc.is_standstill_active() && dc.traffic_mood() == TrafficMood::Calm, "exit vehicle resets mood and standstill");
+
+    // 8. Full reset on hold and dismiss via ConvoyBrain, with zero extra TASK_VEHICLE_CHASE dispatches.
+    CHECK(adapter.companion_follow_calls == initial_chase_calls, "mood/standstill updates never re-dispatch TASK_VEHICLE_CHASE");
+
+    // 9. Standstill TASK_VEHICLE_DRIVE_TO_COORD pull-up (9..45 m), throttling, and green-light resume.
+    {
+        MockAdapter pa;
+        pa.player.valid = true;
+        pa.player.alive = true;
+        pa.player.ped = {1, 0};
+        pa.player.vehicle = {2, 0};
+        pa.player.in_vehicle = true;
+        pa.player.is_driver = true;
+        pa.player.position = {0.0f, 0.0f, 0.0f};
+        pa.player.heading_rad = 0.0f;
+        pa.player.speed_mps = 0.0f;
+
+        ConvoyConfig pcfg;
+        pcfg.escort_vehicle_count = 3;
+        pcfg.formation_preset = FormationPreset::ColumnTrail;
+        pcfg.min_distance_m = 8.0f;
+        for (int i = 0; i < 3; ++i) pcfg.slots[i].crew_count = 1;
+
+        Diagnostics pdiag(32, 0.0);
+        DrivingCallRecorder ptrace;
+        DrivingController pdc(pa, pcfg, ptrace);
+
+        std::vector<ConvoyUnit> punits(3);
+        for (int i = 0; i < 3; ++i) {
+            punits[i].slot_index = i;
+            punits[i].state = UnitState::Escorting;
+            punits[i].vehicle = {100u + static_cast<uint64_t>(i), 0};
+            punits[i].crew[0] = {200u + static_cast<uint64_t>(i), 0};
+            punits[i].active_drive_kind = ActiveDriveKind::CompanionChase;
+            pa.exists[punits[i].vehicle.a] = true;
+            pa.exists[punits[i].crew[0].a] = true;
+        }
+        // slot 0: 14 m behind player (eligible), slot 1: 6.5 m behind slot 0 (too close <= 7 m), slot 2: 50 m behind slot 1 (too far)
+        pa.entity_pos[100] = {0.0f, -14.0f, 0.0f};
+        pa.entity_pos[101] = {0.0f, -20.5f, 0.0f};
+        pa.entity_pos[102] = {0.0f, -70.5f, 0.0f};
+        pa.entity_speed[100] = 0.0f;
+        pa.entity_speed[101] = 0.0f;
+        pa.entity_speed[102] = 0.0f;
+
+        double t = 0.0;
+        pdc.update_pack_order(pa.player, punits, t);
+        // Enter standstill (>= 0.5 s at < 1.0 m/s)
+        for (int i = 0; i < 3; ++i) {
+            t += 0.2;
+            pdc.update_traffic_mood(pa.player, punits, 0.2, t, &pdiag);
+        }
+        CHECK(pdc.is_standstill_active(), "pull-up test enters standstill");
+        CHECK(pa.drive_to_coord_calls == 1, "only 14 m unit gets pull-up (6.5 m and 50 m skipped)");
+        CHECK(pa.last_drive_to_coord_style == 0x104087u, "pull-up uses verified traffic style 0x104087u");
+        CHECK(near(pa.last_drive_to_coord_speed, 6.0f), "pull-up uses 6.0 m/s cruise speed");
+        CHECK(near(pa.last_drive_to_coord_stop_radius, 0.5f), "pull-up uses 0.5 m stop radius");
+        CHECK(near(pa.last_drive_to_coord_dest.x, 0.0f) && near(pa.last_drive_to_coord_dest.y, -6.0f),
+              "pull-up target is 6.0 m behind leader along approach line");
+        CHECK(punits[0].standstill_pullup_active && !punits[1].standstill_pullup_active && !punits[2].standstill_pullup_active,
+              "only slot 0 marked standstill_pullup_active");
+
+        // Leader shift < 2.5 m does not refresh.
+        pa.player.position = {0.0f, 1.5f, 0.0f};
+        t += 2.0; pdc.update_traffic_mood(pa.player, punits, 0.2, t, &pdiag);
+        CHECK(pa.drive_to_coord_calls == 1, "leader shift < 2.5 m does not refresh pull-up");
+
+        // Leader shift >= 2.5 m blocked during 1.5 s cooldown, then allowed up to max 3 dispatches.
+        pa.player.position = {0.0f, 3.0f, 0.0f}; // +3.0 m from original 0.0
+        t += 0.2; pdc.update_traffic_mood(pa.player, punits, 0.2, t, &pdiag);
+        CHECK(pa.drive_to_coord_calls == 2, "leader shift >= 2.5 m refreshes pull-up after cooldown");
+        pa.player.position = {0.0f, 6.0f, 0.0f};
+        t += 0.2; pdc.update_traffic_mood(pa.player, punits, 0.2, t, &pdiag);
+        CHECK(pa.drive_to_coord_calls == 2, "refresh blocked during 1.5 s cooldown");
+        t += 1.6; pdc.update_traffic_mood(pa.player, punits, 0.2, t, &pdiag);
+        CHECK(pa.drive_to_coord_calls == 3, "3rd pull-up dispatch allowed after cooldown");
+        pa.player.position = {0.0f, 10.0f, 0.0f};
+        t += 2.0; pdc.update_traffic_mood(pa.player, punits, 0.2, t, &pdiag);
+        CHECK(pa.drive_to_coord_calls == 3, "pull-up capped at max 3 dispatches per stop");
+
+        // Standstill exit at >= 1.5 m/s clears pull-up and immediately resumes Clip A TASK_VEHICLE_CHASE.
+        const int chase_before_exit = pa.companion_follow_calls;
+        pa.player.speed_mps = 1.5f;
+        t += 0.2; pdc.update_traffic_mood(pa.player, punits, 0.2, t, &pdiag);
+        CHECK(!pdc.is_standstill_active(), "pull-up test exits standstill at 1.5 m/s");
+        CHECK(!punits[0].standstill_pullup_active && punits[0].standstill_pullup_count == 0,
+              "pull-up state cleared on standstill exit");
+        CHECK(pa.companion_follow_calls == chase_before_exit + 1,
+              "standstill exit immediately resumes Clip A TASK_VEHICLE_CHASE");
+        CHECK(near(punits[0].last_sent_pursuit_dist_m, 8.0f),
+              "last_sent_pursuit_dist_m reset and re-synced on resume");
+    }
+
+    ConvoyBrain brain(adapter, diag, cfg);
+    adapter.player.in_vehicle = true;
+    adapter.player.speed_mps = 22.0f;
+    brain.tick(0.2, now + 0.2);
+    brain.set_fleet_hold(true);
+    CHECK(!brain.is_standstill_active() && brain.traffic_mood() == TrafficMood::Calm, "hold resets mood and standstill");
+    brain.dismiss_all(now + 0.4);
+    CHECK(!brain.is_standstill_active() && brain.traffic_mood() == TrafficMood::Calm, "dismiss resets mood and standstill");
+}
+
 } // namespace
 
 int main() {
@@ -2824,6 +3079,7 @@ int main() {
     run_test("saved_fleets", test_saved_fleets);
     run_test("wasted_grouped_respawn", test_wasted_grouped_respawn);
     run_test("busted_and_fade_regroup", test_busted_and_fade_regroup);
+    run_test("phase4_standstill_gap_and_traffic_mood", test_phase4_standstill_gap_and_traffic_mood);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);
