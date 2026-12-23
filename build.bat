@@ -37,6 +37,8 @@ cl /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /W3 /Brepro /D_CRT_SECURE_NO_WARNINGS
     src\spawn_manager.cpp ^
     src\driving_controller.cpp ^
     src\combat_controller.cpp ^
+    src\fleet_regroup.cpp ^
+    src\saved_fleet_spawner.cpp ^
     src\fleet_manager.cpp ^
     src\convoy_brain.cpp ^
     src\ui_strings.cpp ^
@@ -60,6 +62,8 @@ cl /nologo /std:c++17 /O2 /EHsc /MT /LD /utf-8 /W3 /Brepro /D_CRT_SECURE_NO_WARN
     src\spawn_manager.cpp ^
     src\driving_controller.cpp ^
     src\combat_controller.cpp ^
+    src\fleet_regroup.cpp ^
+    src\saved_fleet_spawner.cpp ^
     src\fleet_manager.cpp ^
     src\convoy_brain.cpp ^
     src\ui_strings.cpp ^
@@ -67,6 +71,7 @@ cl /nologo /std:c++17 /O2 /EHsc /MT /LD /utf-8 /W3 /Brepro /D_CRT_SECURE_NO_WARN
     src\vehicle_catalog.cpp ^
     src\vicehook_spawner.cpp ^
     src\vicehook_hygiene.cpp ^
+    src\vicehook_world.cpp ^
     src\vicehook_adapter.cpp ^
     src\order_input.cpp ^
     src\hud_widgets.cpp ^
