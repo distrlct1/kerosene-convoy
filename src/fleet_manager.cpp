@@ -139,11 +139,12 @@ void FleetManager::cleanup_unit_entities(ConvoyUnit& u) {
         adapter_.remove_blip(u.blip_id);
         u.blip_id = 0;
     }
-    for (auto& ped : u.crew) {
-        if (ped.valid()) {
-            adapter_.delete_entity(ped);
-            ped = EntityRef{};
+    for (int k = 0; k < kMaxCrewPerSlot; ++k) {
+        if (u.crew[k].valid()) {
+            adapter_.delete_entity(u.crew[k]);
+            u.crew[k] = EntityRef{};
         }
+        u.crew_armed[k] = false;
     }
     if (saved_veh.valid() || saved_drv.valid()) {
         const bool drv_exists = saved_drv.valid() && adapter_.entity_exists(saved_drv);
@@ -435,13 +436,14 @@ bool FleetManager::remove_driver(
     apply_unit_hygiene(u, false);
 
     // Delete only addon-created driver/crew peds. Never delete or modify the vehicle entity.
-    for (auto& ped : u.crew) {
-        if (ped.valid()) {
-            if (adapter_.entity_exists(ped)) {
-                adapter_.delete_entity(ped);
+    for (int k = 0; k < kMaxCrewPerSlot; ++k) {
+        if (u.crew[k].valid()) {
+            if (adapter_.entity_exists(u.crew[k])) {
+                adapter_.delete_entity(u.crew[k]);
             }
-            ped = EntityRef{};
+            u.crew[k] = EntityRef{};
         }
+        u.crew_armed[k] = false;
     }
     if (saved_veh.valid() || saved_drv.valid()) {
         const bool drv_exists = saved_drv.valid() && adapter_.entity_exists(saved_drv);
@@ -530,12 +532,39 @@ void FleetManager::handle_spawn_result(
         if (u.pending_crew_spawns > 0) --u.pending_crew_spawns;
         if (res.succeeded && res.crew_index >= 0 && res.crew_index < kMaxCrewPerSlot) {
             const EntityRef ped = res.entity;
-            u.crew[res.crew_index] = ped;
-            adapter_.setup_ally_relationships(ped, config_.friendly_fire);
-            adapter_.set_ped_combat_stats(ped, config_.accuracy, config_.engagement_range_m);
-            adapter_.set_ped_health_mult(ped, config_.ped_health_mult);
-            const ModelKey wk = config_.slots[res.slot_index].weapon_keys[res.crew_index];
-            if (wk != 0) adapter_.give_and_select_weapon(ped, wk, config_.weapons_holstered);
+            if (adapter_.is_cop_ped(ped)) {
+                adapter_.delete_entity(ped);
+                ++u.consecutive_faults;
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "Phase5: COP_BLOCKED slot=%d crew=%d",
+                              res.slot_index + 1, res.crew_index);
+                diag_.log(LogLevel::Warning, now_s, msg);
+                notify_user("Police models cannot be escort guards.");
+            } else {
+                u.crew[res.crew_index] = ped;
+                u.crew_armed[res.crew_index] = false;
+                adapter_.setup_ally_relationships(ped, config_.friendly_fire);
+                {
+                    char lmsg[96];
+                    std::snprintf(lmsg, sizeof(lmsg), "Phase5: LAW_STRIPPED slot=%d crew=%d",
+                                  res.slot_index + 1, res.crew_index);
+                    diag_.log(LogLevel::Info, now_s, lmsg);
+                }
+                adapter_.set_ped_combat_stats(ped, config_.accuracy, config_.engagement_range_m);
+                adapter_.set_ped_health_mult(ped, config_.ped_health_mult);
+                ModelKey wk = config_.slots[res.slot_index].weapon_keys[res.crew_index];
+                if (wk == 0) wk = loadout_weapon_key(config_.combat_loadout);
+                if (wk != 0 && !u.crew_armed[res.crew_index]) {
+                    adapter_.give_and_select_weapon(ped, wk, config_.weapons_holstered);
+                    u.crew_armed[res.crew_index] = true;
+                    char amsg[112];
+                    std::snprintf(amsg, sizeof(amsg),
+                                  "Phase5: ARM_QUEUED slot=%d crew=%d weapon=0x%08X holstered=%d",
+                                  res.slot_index + 1, res.crew_index,
+                                  static_cast<unsigned int>(wk), config_.weapons_holstered ? 1 : 0);
+                    diag_.log(LogLevel::Info, now_s, amsg);
+                }
+            }
         } else {
             ++u.consecutive_faults;
         }
@@ -642,6 +671,28 @@ void FleetManager::sync_live_config(std::vector<ConvoyUnit>& units) {
         } else if (!config_.hud_map_blips_enabled && u.blip_id > 0) {
             adapter_.remove_blip(u.blip_id);
             u.blip_id = 0;
+        }
+    }
+}
+
+void FleetManager::rearm_active_crew(std::vector<ConvoyUnit>& units) {
+    const ModelKey wk = loadout_weapon_key(config_.combat_loadout);
+    if (wk == 0) return;
+    for (auto& u : units) {
+        if (u.state == UnitState::Unspawned || u.state == UnitState::Dismissed || u.state == UnitState::Faulted) {
+            continue;
+        }
+        for (int k = 0; k < kMaxCrewPerSlot; ++k) {
+            const EntityRef p = u.crew[k];
+            if (!p.valid() || !adapter_.entity_exists(p) || adapter_.entity_is_dead(p)) continue;
+            adapter_.give_and_select_weapon(p, wk, config_.weapons_holstered);
+            u.crew_armed[k] = true;
+            char amsg[112];
+            std::snprintf(amsg, sizeof(amsg),
+                          "Phase5: ARM_QUEUED slot=%d crew=%d weapon=0x%08X holstered=%d",
+                          u.slot_index + 1, k,
+                          static_cast<unsigned int>(wk), config_.weapons_holstered ? 1 : 0);
+            diag_.log(LogLevel::Info, last_now_s_, amsg);
         }
     }
 }

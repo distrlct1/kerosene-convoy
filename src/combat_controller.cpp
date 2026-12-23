@@ -1,6 +1,9 @@
 #include "combat_controller.h"
 #include "convoy_math.h"
 
+#include <algorithm>
+#include <cstdio>
+
 namespace convoy {
 namespace {
 
@@ -34,6 +37,58 @@ EntityRef CombatController::evaluate_threat(const Vec3& unit_pos) const {
                 break;
             }
         }
+    }
+    return active_threat;
+}
+
+EntityRef CombatController::evaluate_threat(
+    const Vec3& unit_pos,
+    const std::vector<ConvoyUnit>& units,
+    const PlayerSnapshot& player,
+    double now_s) {
+
+    const int wanted = adapter_.get_player_wanted_level();
+    if (wanted != last_wanted_level_) {
+        last_wanted_level_ = wanted;
+        char wmsg[64];
+        std::snprintf(wmsg, sizeof(wmsg), "Phase5: WANTED level=%d", wanted);
+        diag_.log(LogLevel::Info, now_s, wmsg);
+    }
+
+    EntityRef active_threat{};
+    if (config_.roe_posture != RoePosture::Passive) {
+        if (marked_target_.valid() && adapter_.entity_exists(marked_target_) && !adapter_.entity_is_dead(marked_target_)) {
+            active_threat = marked_target_;
+        } else if (config_.roe_posture == RoePosture::Defensive || config_.roe_posture == RoePosture::Aggressive) {
+            std::vector<EntityRef> exclude;
+            if (player.ped.valid()) exclude.push_back(player.ped);
+            for (const auto& u : units) {
+                for (const auto& p : u.crew) {
+                    if (p.valid()) exclude.push_back(p);
+                }
+            }
+            auto threats = adapter_.find_hostile_threats_excluding(unit_pos, config_.engagement_range_m, exclude);
+            for (const auto& t : threats) {
+                if (!t.valid() || !adapter_.entity_exists(t) || adapter_.entity_is_dead(t)) continue;
+                if (std::find(exclude.begin(), exclude.end(), t) != exclude.end()) continue;
+                if (config_.protect_story_leads && adapter_.is_story_lead(t)) continue;
+                if (!config_.target_protected_npcs && adapter_.is_protected_npc(t)) continue;
+                active_threat = t;
+                break;
+            }
+        }
+    }
+
+    if (active_threat.valid()) {
+        if (active_threat != last_engaged_threat_) {
+            last_engaged_threat_ = active_threat;
+            char tmsg[96];
+            std::snprintf(tmsg, sizeof(tmsg), "Phase5: THREAT_ENGAGE roe=%s wanted=%d",
+                          to_string(config_.roe_posture), wanted);
+            diag_.log(LogLevel::Info, now_s, tmsg);
+        }
+    } else {
+        last_engaged_threat_ = EntityRef{};
     }
     return active_threat;
 }
@@ -185,7 +240,11 @@ void CombatController::order_stay_follow_toggle(std::vector<ConvoyUnit>& units) 
 }
 
 void CombatController::order_holster_toggle(std::vector<ConvoyUnit>& units) {
-    config_.weapons_holstered = !config_.weapons_holstered;
+    set_weapons_holstered(units, !config_.weapons_holstered);
+}
+
+void CombatController::set_weapons_holstered(std::vector<ConvoyUnit>& units, bool holstered) {
+    config_.weapons_holstered = holstered;
     for (auto& u : units) {
         for (const auto& p : u.crew) {
             if (p.valid()) adapter_.set_ped_holstered(p, config_.weapons_holstered);

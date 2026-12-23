@@ -46,6 +46,8 @@ public:
     RoePosture cycle_roe();
     void order_stay_follow_toggle();
     void order_holster_toggle();
+    void set_weapons_holstered(bool holstered);
+    void rearm_active_crew();
     void order_post_at_player();
     void order_takedown_aimed();
 

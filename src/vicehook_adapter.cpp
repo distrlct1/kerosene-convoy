@@ -11,6 +11,7 @@
 #include "nativecaller.h"
 #include "natives.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace convoy {
@@ -205,10 +206,101 @@ bool ViceHookNativeAdapter::is_protected_npc(const EntityRef& /*ped*/) {
     return false;
 }
 
-std::vector<EntityRef> ViceHookNativeAdapter::find_hostile_threats(const Vec3& /*center*/, float /*radius_m*/) {
-    // [PENDING PHASE 1 LIVE TRACE] Query nearby armed/hostile peds via worldGetAll(VH_WORLD_PEDS, ...)
-    // once relationship-group / combat-target check natives are verified live.
-    return {};
+bool ViceHookNativeAdapter::is_cop_ped(const EntityRef& ped) {
+    if (!ped.valid()) return false;
+    const Entity p = to_vh(ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(p)) return false;
+    const uint32_t cur = PED::GET_PED_RELATIONSHIP_GROUP_HASH(p);
+    const uint32_t def = PED::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(p);
+    return (cur == kCopRelGroupHash) || (def == kCopRelGroupHash);
+}
+
+int ViceHookNativeAdapter::get_player_wanted_level() {
+    const Entity me = PLAYER::PLAYER_PED_ID();
+    if (!me.valid() || !ENTITY::DOES_ENTITY_EXIST(me)) return 0;
+    return PLAYER::GET_PLAYER_WANTED_LEVEL(me);
+}
+
+std::vector<EntityRef> ViceHookNativeAdapter::find_hostile_threats(const Vec3& center, float radius_m) {
+    return find_hostile_threats_excluding(center, radius_m, {});
+}
+
+std::vector<EntityRef> ViceHookNativeAdapter::find_hostile_threats_excluding(
+    const Vec3& center, float radius_m, const std::vector<EntityRef>& exclude) {
+
+    const Entity me = PLAYER::PLAYER_PED_ID();
+    if (!me.valid() || !ENTITY::DOES_ENTITY_EXIST(me)) return {};
+    const Entity my_veh = PED::GET_VEHICLE_PED_IS_USING(me, FALSE);
+    const int wanted = get_player_wanted_level();
+    const float max_dist_sq = radius_m * radius_m;
+
+    const int total = worldGetAll(VH_WORLD_PEDS, nullptr, 0);
+    if (total <= 0) return {};
+    std::vector<Entity> peds(static_cast<size_t>(total));
+    const int n = worldGetAll(VH_WORLD_PEDS, peds.data(), total);
+    if (n <= 0) return {};
+
+    struct Candidate {
+        EntityRef ref;
+        float dist_sq = 0.0f;
+    };
+    std::vector<Candidate> hits;
+    hits.reserve(8);
+
+    for (int i = 0; i < n; ++i) {
+        const Entity p = peds[i];
+        if (!p.valid() || p == me) continue;
+        const EntityRef ref = from_vh(p);
+        if (std::find(exclude.begin(), exclude.end(), ref) != exclude.end()) continue;
+        if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) continue;
+        if (is_story_lead(ref) || is_protected_npc(ref)) continue;
+
+        const Vec3 pos = from_vh_vec(ENTITY::GET_ENTITY_COORDS(p, TRUE));
+        const float dx = pos.x - center.x;
+        const float dy = pos.y - center.y;
+        const float dz = pos.z - center.z;
+        const float dist_sq = dx * dx + dy * dy + dz * dz;
+        if (dist_sq > max_dist_sq) continue;
+
+        bool hostile =
+            (PED::IS_PED_IN_COMBAT(p, me) != FALSE) ||
+            (ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(me, p, TRUE, FALSE) != FALSE) ||
+            (my_veh.valid() && ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(my_veh, p, TRUE, FALSE) != FALSE);
+
+        if (!hostile) {
+            for (const auto& ex : exclude) {
+                if (!ex.valid() || ex == from_vh(me)) continue;
+                const Entity ep = to_vh(ex);
+                if (PED::IS_PED_IN_COMBAT(p, ep) != FALSE ||
+                    ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(ep, p, TRUE, FALSE) != FALSE) {
+                    hostile = true;
+                    break;
+                }
+            }
+        }
+        if (!hostile && wanted > 0 && is_cop_ped(ref)) {
+            hostile = true;
+        }
+        if (!hostile && wanted > 0 && PED::IS_PED_SHOOTING(p) != FALSE) {
+            hostile = true;
+        }
+        if (hostile) {
+            hits.push_back(Candidate{ref, dist_sq});
+        }
+    }
+
+    std::sort(hits.begin(), hits.end(), [](const Candidate& a, const Candidate& b) {
+        return a.dist_sq < b.dist_sq;
+    });
+
+    constexpr size_t kMaxThreats = 8;
+    const size_t keep = std::min(hits.size(), kMaxThreats);
+    std::vector<EntityRef> out;
+    out.reserve(keep);
+    for (size_t i = 0; i < keep; ++i) {
+        out.push_back(hits[i].ref);
+    }
+    return out;
 }
 
 uint64_t ViceHookNativeAdapter::spawn_vehicle_begin(ModelKey key, const Vec3& pos, float heading_rad) {
@@ -415,9 +507,46 @@ void ViceHookNativeAdapter::set_vehicle_tyres_can_burst(const EntityRef& veh, bo
 
 void ViceHookNativeAdapter::setup_ally_relationships(const EntityRef& ped, bool /*friendly_fire*/) {
     if (!ped.valid()) return;
-    PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(to_vh(ped), TRUE);
-    PED::SET_PED_KEEP_TASK(to_vh(ped), TRUE);
-    // [PENDING PHASE 1 LIVE TRACE] Bind dedicated convoy relationship group once relation ints are traced.
+    const Entity p = to_vh(ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(p) || is_cop_ped(ped)) return;
+
+    // Clear law flags so non-cop guards ignore crime/arrest AI (Kerosene engine_vicehook.cpp:444).
+    LAW::_SET_PED_LAW_BEHAVIOUR(p, 0);
+
+    const Entity me = PLAYER::PLAYER_PED_ID();
+    if (me.valid() && ENTITY::DOES_ENTITY_EXIST(me)) {
+        const uint32_t side = PED::GET_PED_RELATIONSHIP_GROUP_HASH(me);
+        if (side != 0) {
+            PED::SET_PED_RELATIONSHIP_GROUP_HASH(p, side);
+            PED::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(p, side);
+        }
+    }
+
+    PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, TRUE);
+    PED::SET_PED_KEEP_TASK(p, TRUE);
+
+    // Verified GTA VI v1.0.2.1 stand-and-fight attributes (Kerosene src/builds/b1794606036.h).
+    PED::SET_PED_COMBAT_MOVEMENT(p, 0); // Stationary
+    static constexpr int kEnableFlags[] = {
+        7,   // AlwaysFight
+        43,  // DisableFleeFromCombat
+        38,  // DisableBulletReactions
+        42,  // DisableEntryReactions
+        48,  // DisablePinnedDown
+        50,  // DisableReactToBuddyShot
+        61,  // DoDrivebys
+        113, // UseSweptSphereFriendlyBlockingDetection
+    };
+    static constexpr int kDisableFlags[] = {
+        8,   // AlwaysFlee
+        15,  // CanBeOverwhelmed
+        64,  // FleeIfVehicleDamaged
+        65,  // FleeWhilstInVehicle
+        13,  // CanArrest
+        22,  // CanExecuteTarget
+    };
+    for (int id : kEnableFlags) PED::SET_PED_COMBAT_ATTRIBUTES(p, id, TRUE);
+    for (int id : kDisableFlags) PED::SET_PED_COMBAT_ATTRIBUTES(p, id, FALSE);
 }
 
 void ViceHookNativeAdapter::set_ped_combat_stats(const EntityRef& ped, float accuracy_0_100, float /*range_m*/) {
@@ -428,19 +557,16 @@ void ViceHookNativeAdapter::set_ped_combat_stats(const EntityRef& ped, float acc
 
 void ViceHookNativeAdapter::give_and_select_weapon(const EntityRef& ped, ModelKey weapon_key, bool holstered) {
     if (!ped.valid() || weapon_key == 0) return;
-    giveWeapon(to_vh(ped), static_cast<uint32_t>(weapon_key));
-    if (!holstered) {
-        WEAPON::SET_CURRENT_PED_WEAPON(to_vh(ped), static_cast<Hash>(weapon_key), TRUE, 0, FALSE, FALSE, 0);
-    }
+    spawner_.give_weapon_async(ped, weapon_key, holstered);
 }
 
 void ViceHookNativeAdapter::set_ped_holstered(const EntityRef& ped, bool holstered) {
     if (!ped.valid()) return;
     if (holstered) {
-        WEAPON::SET_CURRENT_PED_WEAPON(to_vh(ped), 0xA2719263u /* unarmed fallback */, TRUE, 0, FALSE, FALSE, 0);
+        WEAPON::SET_CURRENT_PED_WEAPON(to_vh(ped), kWeaponUnarmedHash, TRUE, 0, FALSE, FALSE, 0);
     } else {
         const Hash best = WEAPON::GET_BEST_PED_WEAPON(to_vh(ped), FALSE, FALSE);
-        if (best != 0) {
+        if (best != 0 && best != kWeaponUnarmedHash) {
             WEAPON::SET_CURRENT_PED_WEAPON(to_vh(ped), best, TRUE, 0, FALSE, FALSE, 0);
         }
     }

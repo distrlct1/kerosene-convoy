@@ -130,6 +130,55 @@ enum class DisembarkPolicy : int {
     NeverLeaveDriver,
 };
 
+// Verified GTA VI v1.0.2.1 weapon hashes (third_party/Kerosene/src/weapons.cpp:10,77,561-567).
+constexpr uint32_t kWeaponUnarmedHash = 0x5595784Fu;
+
+// Lowercase joaat matching third_party/Kerosene/src/util.cpp:127-138.
+constexpr uint32_t joaat_hash(const char* s) noexcept {
+    uint32_t h = 0;
+    for (; s && *s; ++s) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        h += static_cast<uint8_t>(c);
+        h += h << 10;
+        h ^= h >> 6;
+    }
+    h += h << 3;
+    h ^= h >> 11;
+    h += h << 15;
+    return h;
+}
+
+constexpr uint32_t kCopRelGroupHash = joaat_hash("COP");
+
+enum class CombatLoadout : int {
+    Pistol = 0,
+    Assault,
+    Rifle,
+    Shotgun,
+    Smg,
+    Marksman,
+    Carbine,
+    HeavyMg,
+    Launcher,
+    Count,
+};
+
+constexpr ModelKey loadout_weapon_key(CombatLoadout loadout) noexcept {
+    switch (loadout) {
+        case CombatLoadout::Pistol:   return 0x5875B5DCu; // Klose K17
+        case CombatLoadout::Assault:  return 0x5DD5E66Du; // Kozlov KZ-59
+        case CombatLoadout::Rifle:    return 0x298D4E30u; // Duke 556
+        case CombatLoadout::Shotgun:  return 0x2E40179Cu; // Girardi AZ1200
+        case CombatLoadout::Smg:      return 0x9B877501u; // Vom Feuer VF5
+        case CombatLoadout::Marksman: return 0xF6F083A9u; // Fairview FF-50
+        case CombatLoadout::Carbine:  return 0xACBF3E81u; // Hillinger M306
+        case CombatLoadout::HeavyMg:  return 0xD1882243u; // AdB M350 Combat MG
+        case CombatLoadout::Launcher: return 0x1FEF3CBDu; // Hauners H-AT RPG
+        default:                      return 0x5DD5E66Du;
+    }
+}
+
 enum class DriverStatus : int {
     None = 0,
     Spawning,
@@ -288,6 +337,7 @@ struct ConvoyConfig {
     bool vehicle_driveby = true;
     bool chase_hostile_vehicles = false;
     bool weapons_holstered = false;
+    CombatLoadout combat_loadout = CombatLoadout::Assault;
     float accuracy = 75.0f;
     float engagement_range_m = 60.0f;
 
@@ -334,6 +384,7 @@ const char* to_string(OnFootMode v) noexcept;
 const char* to_string(DriveStylePreset v) noexcept;
 const char* to_string(RoePosture v) noexcept;
 const char* to_string(DisembarkPolicy v) noexcept;
+const char* to_string(CombatLoadout v) noexcept;
 
 VehicleMode      parse_vehicle_mode(const std::string& s) noexcept;
 SeatAssignment   parse_seat_assignment(const std::string& s) noexcept;
@@ -344,5 +395,6 @@ OnFootMode       parse_on_foot_mode(const std::string& s) noexcept;
 DriveStylePreset parse_drive_style_preset(const std::string& s) noexcept;
 RoePosture       parse_roe_posture(const std::string& s) noexcept;
 DisembarkPolicy  parse_disembark_policy(const std::string& s) noexcept;
+CombatLoadout    parse_combat_loadout(const std::string& s) noexcept;
 
 } // namespace convoy

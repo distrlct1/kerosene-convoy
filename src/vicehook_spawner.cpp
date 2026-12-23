@@ -66,6 +66,52 @@ void KEROSENE_CALL spawn_worker_job(void* user) {
     }
 }
 
+struct ArmJobPayload {
+    EntityRef ped;
+    uint32_t weapon_key = 0;
+    bool holstered = false;
+};
+
+uint32_t get_current_weapon_hash(Entity p) {
+    alignas(16) uint64_t out[2] = {};
+    vh::invoke<uint64_t>(0x465FE2ABC5781BB4ull, p, out, 0, FALSE);
+    return static_cast<uint32_t>(out[0]);
+}
+
+void KEROSENE_CALL arm_worker_job(void* user) {
+    std::unique_ptr<ArmJobPayload> job(static_cast<ArmJobPayload*>(user));
+    if (!job || !job->ped.valid() || job->weapon_key == 0) return;
+    const Entity p = to_vh(job->ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) return;
+
+    // ViceHook giveWeapon wraps VI_GIVE_ITEM_TO_PED_ASYNC (0xF6B90B9A3B4F8493ull) with task token/pin/unpin on script fibers.
+    if (giveWeapon(p, job->weapon_key) == FALSE) return;
+    if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) return;
+
+    const uint32_t ammo = WEAPON::GET_PED_AMMO_TYPE_FROM_WEAPON(p, job->weapon_key);
+    if (ammo != 0) {
+        int mx = 0;
+        vh::invoke<uint64_t>(0x85DF36CC23E9EDD3ull, p, &mx, job->weapon_key);
+        if (mx <= 0) mx = 9999;
+        WEAPON::SET_PED_AMMO_BY_TYPE(p, ammo, mx, 0);
+    }
+
+    if (job->holstered) {
+        WEAPON::SET_CURRENT_PED_WEAPON(p, kWeaponUnarmedHash, TRUE, 0, FALSE, FALSE, 0);
+        return;
+    }
+
+    // Retry equip up to 4 times (mirrors Kerosene weapons.cpp:1351-1360).
+    for (int i = 0; i < 4; ++i) {
+        if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) return;
+        WEAPON::SET_CURRENT_PED_WEAPON(p, job->weapon_key, TRUE, 0, FALSE, FALSE, 0);
+        for (int f = 0; f < 15; ++f) {
+            if (get_current_weapon_hash(p) == job->weapon_key) return;
+            WAIT(0);
+        }
+    }
+}
+
 } // namespace
 
 ViceHookSpawner::ViceHookSpawner(const KeroseneApiV1* api)
@@ -181,6 +227,21 @@ ModelKey ViceHookSpawner::resolve_model_key(const char* name) {
         return static_cast<ModelKey>(api_->model_key(api_->context, name));
     }
     return 0;
+}
+
+bool ViceHookSpawner::give_weapon_async(const EntityRef& ped, ModelKey weapon_key, bool holstered) {
+    if (!api_ || !KEROSENE_API_HAS(api_, post_job) || !ped.valid() || weapon_key == 0) {
+        return false;
+    }
+    auto payload = std::make_unique<ArmJobPayload>();
+    payload->ped = ped;
+    payload->weapon_key = static_cast<uint32_t>(weapon_key);
+    payload->holstered = holstered;
+    if (api_->post_job(api_->context, "Convoy arm ped", arm_worker_job, payload.get()) != KEROSENE_OK) {
+        return false;
+    }
+    payload.release();
+    return true;
 }
 
 } // namespace convoy

@@ -45,7 +45,8 @@ Write all code comments, `/docs/` edits, and handoffs in Simplified Technical En
 - NEVER add dependencies, change public APIs, or run destructive commands without approval.
 - NEVER refactor code outside the requested task.
 - Cap fix-retry loops at 3 attempts. If still failing, Stop and report the root error.
-- Stop after completing the requested task. Do NOT commit or push unless told.
+- Stop after completing the requested task.
+- Two-lane git rule: On green `scripts\verify.ps1`, auto-commit and push to the working feature branch; never auto-merge into `main` without explicit user approval.
 - Keep one cohesive job per file; UI files (`ui_menu`, `hud_widgets`, `order_input`, `ui_strings`) must handle UI only via `ConvoyController` (zero natives, INI I/O, or `EntityRef`).
 
 ## Harness Gate (Before Reporting Done)

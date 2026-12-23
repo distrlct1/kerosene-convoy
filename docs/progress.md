@@ -1,7 +1,8 @@
 # Progress (v0.0.1)
 
 ## Baseline Status
-- Current branch: `chore/structural-split` (Phase 2 structural split atop clean `main`).
+- Current branch: `feat/phase5-combat-escort` (Phase 5 v1 Combat Escort atop `main` `acf3ff3`).
+- Implemented Phase 5 v1 Combat Escort: async worker-fiber arming (`give_weapon_async` wrapping `VI_GIVE_ITEM_TO_PED_ASYNC` via ViceHook `giveWeapon` + ammo fill + equip retry), `kWeaponUnarmedHash = 0x5595784Fu`, `is_cop_ped()` (`joaat("COP")`) spawn rejection, `LAW::_SET_PED_LAW_BEHAVIOUR(ped, 0)` strip, player relationship-group binding + verified `b1794606036.h` stand-and-fight attributes, `GET_PLAYER_WANTED_LEVEL(player_ped)`, `find_hostile_threats_excluding()` (`VH_WORLD_PEDS`, closest 8, excludes player/fleet/dead/story/protected), one-shot arming (`crew_armed`), event-driven `Phase5:` logs, and 3 `Combat & ROE` rows under `Advanced / Debug` (15 static pages unchanged). Added `test_phase5_combat_escort` and two-lane git rule in `AGENTS.md`.
 - Executed Phase 2 structural split (zero behavior changes): extracted `src/fleet_regroup.{h,cpp}` and `src/saved_fleet_spawner.{h,cpp}` from `src/fleet_manager.{h,cpp}`, extracted `src/vicehook_world.{h,cpp}` from `src/vicehook_adapter.{h,cpp}`, and updated `build.bat`. Kept `FleetManager` and `ViceHookNativeAdapter` public APIs unchanged.
 - Build: `build.bat` builds `build\ViceHook.lib`, `build\selftest.exe`, `build\ConvoyEscort.asi`, and runs `build\selftest.exe` automatically in step `[4/4]`.
 - Offline tests: `build\selftest.exe` prints pass/fail test count summary (21/21 passing).

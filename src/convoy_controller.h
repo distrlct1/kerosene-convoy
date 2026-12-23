@@ -133,6 +133,8 @@ public:
     void set_match_leader_speed(bool enabled);
     void set_trace_driving_calls(bool enabled);
     void set_roe_posture(RoePosture posture);
+    void set_weapons_holstered(bool holstered);
+    void set_combat_loadout(CombatLoadout loadout);
     void set_disembark_policy(DisembarkPolicy policy);
     void set_all_guards_engage(bool enabled);
     void set_protect_story_leads(bool enabled);

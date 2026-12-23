@@ -130,6 +130,16 @@ public:
     bool mock_fading = false;
     int combat_calls = 0;
     int driveby_calls = 0;
+    int setup_ally_calls = 0;
+    int arm_calls = 0;
+    convoy::ModelKey last_armed_weapon = 0;
+    bool last_armed_holstered = false;
+    int holster_calls = 0;
+    bool last_holstered_state = false;
+    int mock_wanted_level = 0;
+    bool spawn_next_ped_as_cop = false;
+    std::map<uint64_t, bool> cop_peds;
+    std::map<uint64_t, bool> protected_npcs;
     int revert_calls = 0;
     int auto_repair_calls = 0;
     int add_blip_calls = 0;
@@ -256,8 +266,21 @@ public:
         return true;
     }
     bool is_story_lead(const convoy::EntityRef& ped) override { return ped == story_lead || ped == player.ped; }
-    bool is_protected_npc(const convoy::EntityRef&) override { return false; }
+    bool is_protected_npc(const convoy::EntityRef& ped) override { return protected_npcs[ped.a]; }
+    bool is_cop_ped(const convoy::EntityRef& ped) override { return cop_peds[ped.a]; }
+    int get_player_wanted_level() override { return mock_wanted_level; }
     std::vector<convoy::EntityRef> find_hostile_threats(const convoy::Vec3&, float) override { return threats; }
+    std::vector<convoy::EntityRef> find_hostile_threats_excluding(
+        const convoy::Vec3&, float, const std::vector<convoy::EntityRef>& exclude) override {
+        std::vector<convoy::EntityRef> out;
+        for (const auto& t : threats) {
+            if (!t.valid() || !exists[t.a] || dead[t.a]) continue;
+            if (std::find(exclude.begin(), exclude.end(), t) != exclude.end()) continue;
+            if (cop_peds[t.a] && mock_wanted_level <= 0) continue;
+            out.push_back(t);
+        }
+        return out;
+    }
 
     uint64_t spawn_vehicle_begin(convoy::ModelKey, const convoy::Vec3& pos, float) override {
         const uint64_t h = next_spawn_h++;
@@ -272,6 +295,10 @@ public:
         ++spawn_ped_calls;
         const uint64_t h = next_spawn_h++;
         convoy::EntityRef e{next_ent++, 0xBEEF};
+        if (spawn_next_ped_as_cop) {
+            cop_peds[e.a] = true;
+            spawn_next_ped_as_cop = false;
+        }
         pending[h] = Pending{2, e, fail_next_spawns, false};
         entity_pos[e.a] = pos;
         return h;
@@ -394,10 +421,17 @@ public:
     void set_vehicle_siren(const convoy::EntityRef&, bool, bool) override {}
     void set_vehicle_tyres_can_burst(const convoy::EntityRef&, bool) override {}
 
-    void setup_ally_relationships(const convoy::EntityRef&, bool) override {}
+    void setup_ally_relationships(const convoy::EntityRef&, bool) override { ++setup_ally_calls; }
     void set_ped_combat_stats(const convoy::EntityRef&, float, float) override {}
-    void give_and_select_weapon(const convoy::EntityRef&, convoy::ModelKey, bool) override {}
-    void set_ped_holstered(const convoy::EntityRef&, bool) override {}
+    void give_and_select_weapon(const convoy::EntityRef&, convoy::ModelKey wk, bool holstered) override {
+        ++arm_calls;
+        last_armed_weapon = wk;
+        last_armed_holstered = holstered;
+    }
+    void set_ped_holstered(const convoy::EntityRef&, bool holstered) override {
+        ++holster_calls;
+        last_holstered_state = holstered;
+    }
     void task_combat_ped(const convoy::EntityRef&, const convoy::EntityRef&) override { ++combat_calls; }
     void task_driveby_target(const convoy::EntityRef&, const convoy::EntityRef&) override { ++driveby_calls; }
 
@@ -3056,6 +3090,131 @@ void test_phase4_standstill_gap_and_traffic_mood() {
     CHECK(!brain.is_standstill_active() && brain.traffic_mood() == TrafficMood::Calm, "dismiss resets mood and standstill");
 }
 
+void test_phase5_combat_escort() {
+    using namespace convoy;
+
+    // 1. Verified constants & joaat("COP")
+    CHECK(kWeaponUnarmedHash == 0x5595784Fu, "unarmed holster hash matches Kerosene 0x5595784Fu");
+    CHECK(kCopRelGroupHash == joaat_hash("cop"), "joaat_hash is case-insensitive for COP");
+    CHECK(loadout_weapon_key(CombatLoadout::Pistol) == 0x5875B5DCu, "Pistol loadout maps to Klose K17");
+    CHECK(loadout_weapon_key(CombatLoadout::Assault) == 0x5DD5E66Du, "Assault loadout maps to Kozlov KZ-59");
+    CHECK(loadout_weapon_key(CombatLoadout::Launcher) == 0x1FEF3CBDu, "Launcher loadout maps to Hauners H-AT RPG");
+
+    // 2. Cop-model rejection (deleted, not assigned, Phase5: COP_BLOCKED logged)
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.spawn_next_ped_as_cop = true;
+
+        Diagnostics diag(64, 0.0);
+        std::vector<std::string> logs;
+        diag.set_sink([&](LogLevel, const std::string& line) { logs.push_back(line); });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 1;
+        ConvoyBrain brain(adapter, diag, cfg);
+        brain.deploy_all(0.0);
+        for (int i = 0; i < 6; ++i) brain.tick(0.2, 0.2 * (i + 1));
+
+        CHECK(!brain.unit(0).crew[0].valid(), "cop ped rejected and not assigned to crew");
+        CHECK(adapter.deleted_count >= 1, "cop ped deleted on spawn");
+        bool saw_cop_blocked = false;
+        for (const auto& l : logs) {
+            if (l.find("Phase5: COP_BLOCKED") != std::string::npos) saw_cop_blocked = true;
+        }
+        CHECK(saw_cop_blocked, "logs Phase5: COP_BLOCKED on cop ped rejection");
+    }
+
+    // 3. One-shot arming, holster toggle, loadout re-arm, wanted-level transitions, and ROE filtering
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.story_lead = {200, 0};
+        adapter.exists[200] = true;
+        adapter.dead[200] = false;
+
+        Diagnostics diag(64, 0.0);
+        int wanted_log_count = 0;
+        int engage_log_count = 0;
+        bool saw_law_strip = false;
+        bool saw_arm_queued = false;
+        diag.set_sink([&](LogLevel, const std::string& line) {
+            if (line.find("Phase5: WANTED") != std::string::npos) ++wanted_log_count;
+            if (line.find("Phase5: THREAT_ENGAGE") != std::string::npos) ++engage_log_count;
+            if (line.find("Phase5: LAW_STRIPPED") != std::string::npos) saw_law_strip = true;
+            if (line.find("Phase5: ARM_QUEUED") != std::string::npos) saw_arm_queued = true;
+        });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 1;
+        cfg.roe_posture = RoePosture::Passive;
+        cfg.combat_loadout = CombatLoadout::Assault;
+        ConvoyBrain brain(adapter, diag, cfg);
+        ConvoyController controller(brain, cfg);
+
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 6; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(brain.unit(0).crew[0].valid(), "non-cop ped assigned to crew");
+        CHECK(saw_law_strip && saw_arm_queued, "logs LAW_STRIPPED and ARM_QUEUED on spawn");
+        CHECK(adapter.arm_calls == 1, "one-shot arming called exactly once on spawn");
+        CHECK(adapter.last_armed_weapon == loadout_weapon_key(CombatLoadout::Assault), "arms default Assault hash");
+
+        // Tick repeatedly: must NOT re-arm per tick.
+        for (int i = 0; i < 10; ++i) { now += 0.2; brain.tick(0.2, now); }
+        CHECK(adapter.arm_calls == 1, "no per-tick re-arm spam");
+
+        // Holster toggle via controller
+        controller.set_weapons_holstered(true);
+        CHECK(cfg.weapons_holstered && adapter.holster_calls == 1 && adapter.last_holstered_state, "holster sets unarmed state");
+        controller.set_weapons_holstered(false);
+        CHECK(!cfg.weapons_holstered && adapter.holster_calls == 2 && !adapter.last_holstered_state, "unholster clears unarmed state");
+
+        // Changing loadout re-arms active crew once with the new verified hash.
+        controller.set_combat_loadout(CombatLoadout::Shotgun);
+        CHECK(adapter.arm_calls == 2 && adapter.last_armed_weapon == 0x2E40179Cu, "loadout change re-arms with Shotgun hash");
+
+        // Threat & wanted filtering
+        EntityRef dead_ped{301, 0};
+        adapter.exists[301] = true; adapter.dead[301] = true;
+        EntityRef cop_ped{302, 0};
+        adapter.exists[302] = true; adapter.dead[302] = false; adapter.cop_peds[302] = true;
+        EntityRef guard_ped = brain.unit(0).crew[0];
+        adapter.threats = {adapter.story_lead, guard_ped, dead_ped, cop_ped};
+
+        // Passive ignores all threats even when wanted > 0.
+        adapter.mock_wanted_level = 2;
+        const int wanted_before = wanted_log_count;
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(wanted_log_count == wanted_before + 1, "wanted level change logs once on transition");
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(wanted_log_count == wanted_before + 1, "unchanged wanted level does not spam logs");
+
+        // Calm (wanted == 0) + Defensive: cop ped filtered out, story lead/fleet/dead skipped.
+        adapter.mock_wanted_level = 0;
+        controller.set_roe_posture(RoePosture::Defensive);
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(brain.unit(0).state != UnitState::CombatOnFoot && brain.unit(0).state != UnitState::CombatInVehicle,
+              "calm cop, dead ped, story lead, and fleet crew ignored in Defensive");
+
+        // Wanted > 0 + Defensive: engages cop ped and logs THREAT_ENGAGE once.
+        adapter.mock_wanted_level = 3;
+        const int engage_before = engage_log_count;
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(engage_log_count == engage_before + 1, "logs THREAT_ENGAGE on hostile cop while wanted");
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(engage_log_count == engage_before + 1, "same threat does not spam THREAT_ENGAGE");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3080,6 +3239,7 @@ int main() {
     run_test("wasted_grouped_respawn", test_wasted_grouped_respawn);
     run_test("busted_and_fade_regroup", test_busted_and_fade_regroup);
     run_test("phase4_standstill_gap_and_traffic_mood", test_phase4_standstill_gap_and_traffic_mood);
+    run_test("phase5_combat_escort", test_phase5_combat_escort);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);

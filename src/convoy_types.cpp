@@ -102,6 +102,21 @@ const char* to_string(DisembarkPolicy v) noexcept {
     return "StayNearVehicle";
 }
 
+const char* to_string(CombatLoadout v) noexcept {
+    switch (v) {
+        case CombatLoadout::Pistol:   return "Pistol";
+        case CombatLoadout::Assault:  return "Assault";
+        case CombatLoadout::Rifle:    return "Rifle";
+        case CombatLoadout::Shotgun:  return "Shotgun";
+        case CombatLoadout::Smg:      return "Smg";
+        case CombatLoadout::Marksman: return "Marksman";
+        case CombatLoadout::Carbine:  return "Carbine";
+        case CombatLoadout::HeavyMg:  return "HeavyMg";
+        case CombatLoadout::Launcher: return "Launcher";
+        default:                      return "Assault";
+    }
+}
+
 VehicleMode parse_vehicle_mode(const std::string& s) noexcept {
     if (s == "FixedModel")  return VehicleMode::FixedModel;
     if (s == "PresetClass") return VehicleMode::PresetClass;
@@ -173,6 +188,18 @@ DisembarkPolicy parse_disembark_policy(const std::string& s) noexcept {
     if (s == "FullAssault")      return DisembarkPolicy::FullAssault;
     if (s == "NeverLeaveDriver") return DisembarkPolicy::NeverLeaveDriver;
     return DisembarkPolicy::StayNearVehicle;
+}
+
+CombatLoadout parse_combat_loadout(const std::string& s) noexcept {
+    if (s == "Pistol")   return CombatLoadout::Pistol;
+    if (s == "Rifle")    return CombatLoadout::Rifle;
+    if (s == "Shotgun")  return CombatLoadout::Shotgun;
+    if (s == "Smg")      return CombatLoadout::Smg;
+    if (s == "Marksman") return CombatLoadout::Marksman;
+    if (s == "Carbine")  return CombatLoadout::Carbine;
+    if (s == "HeavyMg")  return CombatLoadout::HeavyMg;
+    if (s == "Launcher") return CombatLoadout::Launcher;
+    return CombatLoadout::Assault;
 }
 
 } // namespace convoy

@@ -46,7 +46,11 @@ public:
     bool delete_ambient_vehicle(const EntityRef& vehicle) override;
     bool is_story_lead(const EntityRef& ped) override;
     bool is_protected_npc(const EntityRef& ped) override;
+    bool is_cop_ped(const EntityRef& ped) override;
+    int get_player_wanted_level() override;
     std::vector<EntityRef> find_hostile_threats(const Vec3& center, float radius_m) override;
+    std::vector<EntityRef> find_hostile_threats_excluding(
+        const Vec3& center, float radius_m, const std::vector<EntityRef>& exclude) override;
 
     uint64_t spawn_vehicle_begin(ModelKey key, const Vec3& pos, float heading_rad) override;
     uint64_t spawn_ped_begin(ModelKey key, const Vec3& pos, float heading_rad) override;

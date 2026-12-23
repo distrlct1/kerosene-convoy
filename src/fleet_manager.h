@@ -83,6 +83,7 @@ public:
         const TransitionFn& transition);
 
     void sync_live_config(std::vector<ConvoyUnit>& units);
+    void rearm_active_crew(std::vector<ConvoyUnit>& units);
     void apply_unit_hygiene(ConvoyUnit& u, bool enable);
     void cleanup_unit_entities(ConvoyUnit& u);
 

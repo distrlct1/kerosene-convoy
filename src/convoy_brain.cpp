@@ -237,6 +237,14 @@ void ConvoyBrain::order_holster_toggle() {
     combat_.order_holster_toggle(units_);
 }
 
+void ConvoyBrain::set_weapons_holstered(bool holstered) {
+    combat_.set_weapons_holstered(units_, holstered);
+}
+
+void ConvoyBrain::rearm_active_crew() {
+    fleet_.rearm_active_crew(units_);
+}
+
 void ConvoyBrain::order_post_at_player() {
     combat_.order_post_at_player(units_);
 }
@@ -456,7 +464,7 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
     }
 
     // Threat evaluation (respects ROE & story-lead protection)
-    const EntityRef active_threat = combat_.evaluate_threat(unit_pos);
+    const EntityRef active_threat = combat_.evaluate_threat(unit_pos, units_, player, now_s);
 
     auto tr = [this](ConvoyUnit& unit, UnitState next, double t) {
         transition(unit, next, t);

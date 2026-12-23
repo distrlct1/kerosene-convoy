@@ -348,6 +348,15 @@ void ConvoyController::set_trace_driving_calls(bool enabled) {
 }
 
 void ConvoyController::set_roe_posture(RoePosture posture) { config_.roe_posture = posture; }
+
+void ConvoyController::set_weapons_holstered(bool holstered) {
+    brain_.set_weapons_holstered(holstered);
+}
+
+void ConvoyController::set_combat_loadout(CombatLoadout loadout) {
+    config_.combat_loadout = loadout;
+    brain_.rearm_active_crew();
+}
 void ConvoyController::set_disembark_policy(DisembarkPolicy policy) { config_.disembark_policy = policy; }
 void ConvoyController::set_all_guards_engage(bool enabled) { config_.all_guards_engage = enabled; }
 void ConvoyController::set_protect_story_leads(bool enabled) { config_.protect_story_leads = enabled; }

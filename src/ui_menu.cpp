@@ -9,6 +9,18 @@ namespace {
 
 constexpr const char* kFleetOrders[] = {"Follow Me", "Hold Position"};
 constexpr const char* kDriveStyles[] = {"Normal", "Tactical", "Fast"};
+constexpr const char* kRoeLabels[] = {"Passive", "Defensive", "Aggressive", "Marked Only"};
+constexpr const char* kLoadoutLabels[] = {
+    "Klose K17 (Pistol)",
+    "Kozlov KZ-59 (Assault)",
+    "Duke 556 (Rifle)",
+    "Girardi AZ1200 (Shotgun)",
+    "Vom Feuer VF5 (SMG)",
+    "Fairview FF-50 (Marksman)",
+    "Hillinger M306 (Carbine)",
+    "AdB M350 (Heavy MG)",
+    "Hauners H-AT (RPG)",
+};
 
 DriveStylePreset drive_style_from_index(int idx) {
     switch (idx) {
@@ -541,6 +553,34 @@ void UiMenu::build(const KeroseneApiV1* api) {
         controller_.hud_enabled() ? 1 : 0,
         [](void* u, int32_t v) {
             static_cast<UiMenu*>(u)->controller_.set_hud_enabled(v != 0);
+        }, this));
+
+    if (has_headers) api->add_header(c, adv, "Combat & ROE");
+
+    keep(api->add_list(c, adv, "ROE",
+        "When escort guards engage threats (Passive, Defensive, Aggressive, or Marked Only).",
+        kRoeLabels, 4, static_cast<int32_t>(cfg.roe_posture),
+        [](void* u, int32_t v) {
+            if (v >= 0 && v < static_cast<int32_t>(RoePosture::Count)) {
+                static_cast<UiMenu*>(u)->controller_.set_roe_posture(static_cast<RoePosture>(v));
+            }
+        }, this));
+
+    keep(api->add_list(c, adv, "Escort Loadout",
+        "Verified weapon given to hired escort guards.",
+        kLoadoutLabels, static_cast<int32_t>(CombatLoadout::Count),
+        static_cast<int32_t>(cfg.combat_loadout),
+        [](void* u, int32_t v) {
+            if (v >= 0 && v < static_cast<int32_t>(CombatLoadout::Count)) {
+                static_cast<UiMenu*>(u)->controller_.set_combat_loadout(static_cast<CombatLoadout>(v));
+            }
+        }, this));
+
+    keep(api->add_toggle(c, adv, "Weapons Holstered",
+        "Switches escort guards between unarmed holster and their loadout weapon.",
+        cfg.weapons_holstered ? 1 : 0,
+        [](void* u, int32_t v) {
+            static_cast<UiMenu*>(u)->controller_.set_weapons_holstered(v != 0);
         }, this));
 
     if (has_headers) api->add_header(c, adv, "Hotkeys");

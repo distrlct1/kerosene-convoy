@@ -24,6 +24,7 @@ public:
     void spawn_cancel(uint64_t handle);
     void delete_entity(const EntityRef& e);
     ModelKey resolve_model_key(const char* name);
+    bool give_weapon_async(const EntityRef& ped, ModelKey weapon_key, bool holstered);
 
 private:
     struct PendingJobSpawn {

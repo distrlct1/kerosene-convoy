@@ -33,6 +33,7 @@ struct ConvoyUnit {
     bool veh_speed_mod_applied = false;
     bool veh_racing_applied = false;
     std::array<EntityRef, kMaxCrewPerSlot> crew{};
+    std::array<bool, kMaxCrewPerSlot> crew_armed{};
     int crew_alive_count = 0;
     int blip_id = 0;
 
