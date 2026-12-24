@@ -139,6 +139,13 @@ public:
     bool last_infinite_ammo_clip = false;
     std::map<uint64_t, bool> mock_ped_shooting;
     std::map<uint64_t, bool> mock_ped_doing_driveby;
+    std::map<uint64_t, int> mock_max_passengers;
+    std::map<convoy::ModelKey, int> mock_model_seats;
+    std::map<uint64_t, bool> mock_seat_free;
+    bool mock_duo_partner_nearby = false;
+    int leave_any_vehicle_calls = 0;
+    convoy::EntityRef last_leave_any_ped;
+    int warp_into_vehicle_calls = 0;
     int setup_ally_calls = 0;
     int arm_calls = 0;
     convoy::ModelKey last_armed_weapon = 0;
@@ -179,7 +186,18 @@ public:
     convoy::ModelKey get_entity_model(const convoy::EntityRef&) override { return 0x1122334455667788ull; }
     convoy::EntityRef get_vehicle_ped_is_in(const convoy::EntityRef& ped) override { return entity_veh[ped.a]; }
     convoy::EntityRef get_ped_in_seat(const convoy::EntityRef&, int) override { return {}; }
-    bool is_vehicle_seat_free(const convoy::EntityRef&, int) override { return true; }
+    bool is_vehicle_seat_free(const convoy::EntityRef& veh, int) override {
+        auto it = mock_seat_free.find(veh.a);
+        return (it == mock_seat_free.end()) ? true : it->second;
+    }
+    int get_vehicle_max_passengers(const convoy::EntityRef& veh) override {
+        auto it = mock_max_passengers.find(veh.a);
+        return (it == mock_max_passengers.end()) ? -1 : it->second;
+    }
+    int get_vehicle_model_seats(convoy::ModelKey key) override {
+        auto it = mock_model_seats.find(key);
+        return (it == mock_model_seats.end()) ? -1 : it->second;
+    }
     bool is_vehicle_driveable(const convoy::EntityRef& veh) override {
         auto it = driveable.find(veh.a);
         return (it == driveable.end()) ? true : it->second;
@@ -278,6 +296,11 @@ public:
     bool is_story_lead(const convoy::EntityRef& ped) override { return ped == story_lead || ped == player.ped; }
     bool is_protected_npc(const convoy::EntityRef& ped) override { return protected_npcs[ped.a]; }
     bool is_cop_ped(const convoy::EntityRef& ped) override { return cop_peds[ped.a]; }
+    bool has_nearby_on_foot_duo_partner(
+        const convoy::EntityRef&, const convoy::EntityRef&,
+        const std::vector<convoy::EntityRef>&, float) override {
+        return mock_duo_partner_nearby;
+    }
     int get_player_wanted_level() override { return mock_wanted_level; }
     std::vector<convoy::EntityRef> find_hostile_threats(const convoy::Vec3&, float) override { return threats; }
     std::vector<convoy::EntityRef> find_hostile_threats_excluding(
@@ -352,7 +375,13 @@ public:
     void task_leave_vehicle(const convoy::EntityRef& ped, const convoy::EntityRef&) override {
         entity_veh[ped.a] = {};
     }
+    void task_leave_any_vehicle(const convoy::EntityRef& ped, int, int) override {
+        ++leave_any_vehicle_calls;
+        last_leave_any_ped = ped;
+        entity_veh[ped.a] = {};
+    }
     void task_warp_into_vehicle(const convoy::EntityRef& ped, const convoy::EntityRef& veh, int) override {
+        ++warp_into_vehicle_calls;
         entity_veh[ped.a] = veh;
     }
     void task_vehicle_escort(const convoy::EntityRef& driver, const convoy::EntityRef&, const convoy::EntityRef& target_veh,
@@ -1318,7 +1347,7 @@ void test_expandable_fleet_and_target_preview() {
 
     CHECK(controller.fleet_capacity() == 5, "default fleet capacity is 5");
     CHECK(cfg.roe_posture == RoePosture::Passive, "drivers-only default ROE is Passive");
-    CHECK(cfg.slots[0].crew_count == 1, "drivers-only default crew_count is 1");
+    CHECK(cfg.slots[0].crew_count == 2, "Phase 5 v5 default crew_count is 2");
 
     // Target preview: None when no vehicles exist
     char preview[96] = {};
@@ -3676,6 +3705,269 @@ void test_phase5_v4_regressions() {
     CHECK(adapter.drive_by_native_calls == 3, "re-issues after 2.5s when is_ped_doing_driveby is false");
 }
 
+void test_phase5_v5_regressions() {
+    using namespace convoy;
+
+    // (a) 2-crew spawn caps correctly on 2-door and 4-door in both SavedFleetSpawner and adopt_closest_vehicle.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.position = {0.0f, 0.0f, 0.0f};
+        adapter.exists[1] = true;
+
+        Diagnostics diag(64, 0.0);
+        ConvoyConfig cfg;
+        cfg.slots[0].crew_count = 4; // Should cap to 2 on 2-door adopt
+        cfg.slots[1].crew_count = 2; // Should stay 2 on 4-door adopt
+        ConvoyBrain brain(adapter, diag, cfg);
+
+        EntityRef two_door{201, 0x1};
+        EntityRef four_door{202, 0x2};
+        adapter.exists[201] = true; adapter.dead[201] = false; adapter.driveable[201] = true;
+        adapter.exists[202] = true; adapter.dead[202] = false; adapter.driveable[202] = true;
+        adapter.entity_pos[201] = {5.0f, 0.0f, 0.0f};
+        adapter.entity_pos[202] = {12.0f, 0.0f, 0.0f};
+        adapter.mock_max_passengers[201] = 1; // 2-door (driver + 1)
+        adapter.mock_max_passengers[202] = 3; // 4-door (driver + 3)
+        adapter.nearby_vehicles = {two_door, four_door};
+
+        int slot0 = -1, slot1 = -1;
+        CHECK(brain.adopt_closest_vehicle(0.0, &slot0) == AdoptResult::Adopted && slot0 == 0,
+              "adopt 2-door into slot 0");
+        CHECK(brain.unit(0).pending_crew_spawns == 2, "adopt caps crew_count=4 to 2 on 2-door");
+        CHECK(brain.adopt_closest_vehicle(0.1, &slot1) == AdoptResult::Adopted && slot1 == 1,
+              "adopt 4-door into slot 1");
+        CHECK(brain.unit(1).pending_crew_spawns == 2, "adopt spawns 2 crew on 4-door when crew_count=2");
+
+        // SavedFleetSpawner cap check using model seat count.
+        SavedFleetSlot saved;
+        SavedCarRecord c0; c0.model_key = 0x1111u; c0.vehicle_label = "Coupe";
+        SavedCarRecord c1; c1.model_key = 0x2222u; c1.vehicle_label = "Sedan";
+        saved.cars = {c0, c1};
+        adapter.mock_model_seats[0x1111u] = 2;
+        adapter.mock_model_seats[0x2222u] = 4;
+        brain.spawn_saved_fleet(saved, true, 1.0);
+        CHECK(brain.unit(0).pending_crew_spawns == 2, "SavedFleetSpawner caps 2-door model to 2 crew");
+        CHECK(brain.unit(1).pending_crew_spawns == 2, "SavedFleetSpawner spawns 2 crew on 4-door model");
+    }
+
+    // (b) Player rides passenger (!is_driver) -> holds/parks u.vehicle, logs PASSENGER_HOLD once, zero detach.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(64, 0.0);
+        int hold_logs = 0;
+        diag.set_sink([&](LogLevel, const std::string& line) {
+            if (line.find("Phase5: PASSENGER_HOLD") != std::string::npos) ++hold_logs;
+        });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 2;
+        cfg.roe_posture = RoePosture::Defensive;
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 16; ++i) { now += 0.2; brain.tick(0.2, now); }
+        const EntityRef unit_veh = brain.unit(0).vehicle;
+        CHECK(brain.unit(0).state == UnitState::Escorting && unit_veh.valid(), "starts Escorting");
+
+        // Player gets in shotgun / backseat (!is_driver).
+        adapter.player.vehicle = unit_veh;
+        adapter.player.is_driver = false;
+        const int clear_before = adapter.clear_tasks_calls;
+        now += 0.2; brain.tick(0.2, now);
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(brain.unit(0).vehicle == unit_veh, "passenger hold keeps vehicle attached");
+        CHECK(brain.unit(0).state == UnitState::Escorting, "passenger hold does NOT switch on foot");
+        CHECK(adapter.clear_tasks_calls > clear_before, "passenger hold stops chase task");
+        CHECK(hold_logs == 1, "PASSENGER_HOLD logged once per entry");
+    }
+
+    // (c) Player takes driver seat (Solo) -> detaches u.vehicle, mixed crew[0] on-foot / crew[1] drive-by, SHOOT_CHECK crew=.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(128, 0.0);
+        bool saw_sc_c0 = false, saw_sc_c1 = false;
+        diag.set_sink([&](LogLevel, const std::string& line) {
+            if (line.find("Phase5: SHOOT_CHECK slot=1 crew=0") != std::string::npos) saw_sc_c0 = true;
+            if (line.find("Phase5: SHOOT_CHECK slot=1 crew=1") != std::string::npos) saw_sc_c1 = true;
+        });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 2;
+        cfg.roe_posture = RoePosture::Defensive;
+        cfg.vehicle_driveby = true;
+        cfg.driveby_native = "drive_by";
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 16; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        const EntityRef drv = brain.unit(0).crew[0];
+        const EntityRef gun = brain.unit(0).crew[1];
+        const EntityRef unit_veh = brain.unit(0).vehicle;
+        adapter.mock_duo_partner_nearby = false;
+        adapter.mock_max_passengers[unit_veh.a] = 1;
+        adapter.entity_speed[unit_veh.a] = 0.0f;
+
+        EntityRef threat{940, 0xABCD};
+        adapter.exists[940] = true; adapter.dead[940] = false; adapter.cop_peds[940] = true;
+        adapter.mock_wanted_level = 3;
+        adapter.threats = {threat};
+
+        // Player takes driver seat: crew[0] ejected on foot, crew[1] stays in shotgun.
+        adapter.player.vehicle = unit_veh;
+        adapter.player.is_driver = true;
+        adapter.entity_veh[drv.a] = EntityRef{};
+        adapter.entity_veh[gun.a] = unit_veh;
+
+        const int combat_before = adapter.combat_calls;
+        const int db_before = adapter.drive_by_native_calls;
+        now += 0.2; brain.tick(0.2, now); // Detaches u.vehicle -> CombatOnFoot
+        CHECK(!brain.unit(0).vehicle.valid(), "Solo driver takeover detaches vehicle");
+        CHECK(adapter.leave_any_vehicle_calls == 0, "Solo driver takeover keeps crew[1] seated");
+        now += 0.2; brain.tick(0.2, now); // Mixed per-crew combat
+        CHECK(adapter.combat_calls > combat_before, "crew[0] receives TASK_COMBAT_PED on foot");
+        CHECK(adapter.drive_by_native_calls > db_before, "crew[1] keeps receiving TASK_DRIVE_BY while seated");
+        CHECK(brain.unit(0).crew_on_foot_style[0], "crew[0] on-foot combat style true");
+        CHECK(!brain.unit(0).crew_on_foot_style[1], "crew[1] on-foot combat style false");
+        CHECK(saw_sc_c0 && saw_sc_c1, "SHOOT_CHECK logs crew=0 and crew=1 separately");
+    }
+
+    // (d) Duo bailout rules: 2-door + low speed bails crew[1]; 4-door keeps; high speed skips.
+    auto run_duo_case = [](int max_pass, float speed_mps, bool expect_bailout, const char* label) {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(64, 0.0);
+        int bail_logs = 0;
+        diag.set_sink([&](LogLevel, const std::string& line) {
+            if (line.find("Phase5: DUO_BAILOUT") != std::string::npos) ++bail_logs;
+        });
+
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 2;
+        cfg.roe_posture = RoePosture::Defensive;
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 16; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        const EntityRef drv = brain.unit(0).crew[0];
+        const EntityRef gun = brain.unit(0).crew[1];
+        const EntityRef unit_veh = brain.unit(0).vehicle;
+        adapter.mock_duo_partner_nearby = true;
+        adapter.mock_max_passengers[unit_veh.a] = max_pass;
+        adapter.entity_speed[unit_veh.a] = speed_mps;
+        adapter.player.vehicle = unit_veh;
+        adapter.player.is_driver = true;
+        adapter.entity_veh[drv.a] = EntityRef{};
+        adapter.entity_veh[gun.a] = unit_veh;
+
+        now += 0.2; brain.tick(0.2, now);
+        CHECK((adapter.leave_any_vehicle_calls == (expect_bailout ? 1 : 0)), label);
+        CHECK((bail_logs == (expect_bailout ? 1 : 0)), "DUO_BAILOUT log matches expectation");
+    };
+    run_duo_case(1, 0.5f, true, "Duo 2-door low speed bails crew[1]");
+    run_duo_case(3, 0.5f, false, "Duo 4-door keeps crew[1] seated");
+    run_duo_case(1, 5.0f, false, "Duo 2-door high speed skips bailout");
+
+    // (e) Dead-driver promotion guards against player driving u.vehicle; normal promotion re-arms pistol.
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(64, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 2;
+        cfg.roe_posture = RoePosture::Defensive;
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 16; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        const EntityRef unit_veh = brain.unit(0).vehicle;
+        const EntityRef drv = brain.unit(0).crew[0];
+        const EntityRef gun = brain.unit(0).crew[1];
+        adapter.player.vehicle = unit_veh; // Player occupies unit_veh
+        adapter.dead[drv.a] = true;
+        const int warp_before = adapter.warp_into_vehicle_calls;
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(brain.unit(0).crew[0] == gun, "promotes crew[1] data to crew[0]");
+        CHECK(adapter.warp_into_vehicle_calls == warp_before,
+              "dead-driver promotion does NOT warp crew[1] while player is in u.vehicle");
+    }
+    {
+        MockAdapter adapter;
+        adapter.player.valid = true;
+        adapter.player.alive = true;
+        adapter.player.in_vehicle = true;
+        adapter.player.is_driver = true;
+        adapter.player.ped = {1, 0};
+        adapter.player.vehicle = {2, 0};
+        adapter.exists[1] = true;
+        adapter.exists[2] = true;
+
+        Diagnostics diag(64, 0.0);
+        ConvoyConfig cfg;
+        cfg.escort_vehicle_count = 1;
+        cfg.slots[0].crew_count = 2;
+        cfg.roe_posture = RoePosture::Defensive;
+        ConvoyBrain brain(adapter, diag, cfg);
+        double now = 0.0;
+        brain.deploy_all(now);
+        for (int i = 0; i < 16; ++i) { now += 0.2; brain.tick(0.2, now); }
+
+        const EntityRef drv = brain.unit(0).crew[0];
+        const EntityRef gun = brain.unit(0).crew[1];
+        adapter.dead[drv.a] = true;
+        const int warp_before = adapter.warp_into_vehicle_calls;
+        const int arm_before = adapter.arm_calls;
+        now += 0.2; brain.tick(0.2, now);
+        CHECK(brain.unit(0).crew[0] == gun, "normal promotion moves crew[1] to crew[0]");
+        CHECK(adapter.warp_into_vehicle_calls == warp_before + 1, "normal promotion warps to driver seat");
+        CHECK(adapter.arm_calls == arm_before + 1 && adapter.last_armed_by_crew[0] == kWeaponDriverPistolHash,
+              "normal promotion re-arms driver pistol kWeaponDriverPistolHash");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3704,6 +3996,7 @@ int main() {
     run_test("phase5_v2_regressions", test_phase5_v2_regressions);
     run_test("phase5_v3_regressions", test_phase5_v3_regressions);
     run_test("phase5_v4_regressions", test_phase5_v4_regressions);
+    run_test("phase5_v5_regressions", test_phase5_v5_regressions);
 
     if (g_failures == 0) {
         std::printf("[PASS] %d/%d tests passed (0 failed).\n", g_tests_passed, g_tests_run);

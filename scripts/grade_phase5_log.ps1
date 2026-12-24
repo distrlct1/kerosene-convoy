@@ -27,7 +27,8 @@ $p5 = @($session | Where-Object { $_ -match 'Phase5:' -and $_ -notmatch 'GET_CUR
 $dropped = @($session | Where-Object { $_ -match 'convoy-escort:.*log lines dropped' })
 $errors = @($p5 | Where-Object { $_ -match 'ERROR|FAULT|FAIL' })
 
-$armedPistol = @($p5 | Where-Object { $_ -match 'Phase5:\s+ARMED.*weapon=0x5875B5DC' })
+$armedCrew0 = @($p5 | Where-Object { $_ -match 'Phase5:\s+ARMED\s+slot=\d+\s+crew=0.*weapon=0x5875B5DC.*ok=1' })
+$armedCrew1 = @($p5 | Where-Object { $_ -match 'Phase5:\s+ARMED\s+slot=\d+\s+crew=1.*ok=1' })
 $followCombat = @($p5 | Where-Object { $_ -match 'Phase5:\s+FOLLOW_COMBAT' })
 $shootLines = @($p5 | Where-Object { $_ -match 'Phase5:\s+SHOOT_CHECK' })
 $shootHits = @($shootLines | Where-Object { $_ -match 'shooting=1|latched=1' })
@@ -109,22 +110,24 @@ foreach ($line in $p5) {
     }
 }
 
-# Per-slot SHOOT_CHECK breakdown.
+# Per-(slot, crew) SHOOT_CHECK breakdown.
 $slotShoot = @{}
 foreach ($line in $shootLines) {
     if ($line -match 'slot=(\d+)') {
         $s = $Matches[1]
-        if (-not $slotShoot.ContainsKey($s)) {
-            $slotShoot[$s] = @{ total = 0; s1 = 0; l1 = 0; d1 = 0 }
+        $c = if ($line -match 'crew=(\d+)') { $Matches[1] } else { "0" }
+        $key = "slot=$s crew=$c"
+        if (-not $slotShoot.ContainsKey($key)) {
+            $slotShoot[$key] = @{ total = 0; s1 = 0; l1 = 0; d1 = 0 }
         }
-        $slotShoot[$s].total++
-        if ($line -match 'shooting=1') { $slotShoot[$s].s1++ }
-        if ($line -match 'latched=1')  { $slotShoot[$s].l1++ }
-        if ($line -match 'driveby=1')  { $slotShoot[$s].d1++ }
+        $slotShoot[$key].total++
+        if ($line -match 'shooting=1') { $slotShoot[$key].s1++ }
+        if ($line -match 'latched=1')  { $slotShoot[$key].l1++ }
+        if ($line -match 'driveby=1')  { $slotShoot[$key].d1++ }
     }
 }
 
-Write-Host "=== Phase 5 v4 Log Grade ==="
+Write-Host "=== Phase 5 v5 Log Grade ==="
 Write-Host "Log: $LogPath (session lines: $($session.Count), start line: $($startIdx + 1))"
 
 $deadDetail = if ($guardDeadIssues.Count -eq 0) {
@@ -135,7 +138,7 @@ $deadDetail = if ($guardDeadIssues.Count -eq 0) {
 
 $checks = @(
     @{ Name = "THREAT_ENGAGE rate <= 0.5/s/slot"; Ok = ($maxSteadyRate -le 0.5); Detail = $maxRunDetail },
-    @{ Name = "ARMED pistol 0x5875B5DC logged";   Ok = ($armedPistol.Count -gt 0); Detail = "count=$($armedPistol.Count)" },
+    @{ Name = "ARMED crew0 pistol / crew1 ok=1";  Ok = ($armedCrew0.Count -gt 0); Detail = "crew0=$($armedCrew0.Count), crew1=$($armedCrew1.Count)" },
     @{ Name = "FOLLOW_COMBAT present on combat";  Ok = ($engageLines.Count -eq 0 -or $followCombat.Count -gt 0); Detail = "count=$($followCombat.Count)" },
     @{ Name = "SHOOT_CHECK shooting=1|latched=1"; Ok = ($shootHits.Count -gt 0); Detail = "hits=$($shootHits.Count)/$($shootLines.Count)" },
     @{ Name = "GUARD_DEAD clean (no post-death)"; Ok = ($guardDeadIssues.Count -eq 0); Detail = $deadDetail },
@@ -151,9 +154,9 @@ foreach ($c in $checks) {
 
 if ($slotShoot.Count -gt 0) {
     Write-Host "--- Per-Slot SHOOT_CHECK ---"
-    foreach ($s in ($slotShoot.Keys | Sort-Object)) {
-        $d = $slotShoot[$s]
-        Write-Host ("  slot={0}: shooting=1 ({1}), latched=1 ({2}), driveby=1 ({3}), total={4}" -f $s, $d.s1, $d.l1, $d.d1, $d.total)
+    foreach ($k in ($slotShoot.Keys | Sort-Object)) {
+        $d = $slotShoot[$k]
+        Write-Host ("  {0}: shooting=1 ({1}), latched=1 ({2}), driveby=1 ({3}), total={4}" -f $k, $d.s1, $d.l1, $d.d1, $d.total)
     }
 }
 

@@ -174,6 +174,12 @@ void FleetManager::cleanup_unit_entities(ConvoyUnit& u) {
     u.pending_vehicle_spawn = false;
     u.pending_crew_spawns = 0;
     u.last_auto_repair_s = -10.0;
+    u.crew_on_foot_style.fill(false);
+    u.crew_fired_in_window.fill(false);
+    u.crew_last_shooting_state.fill(-1);
+    u.crew_last_shoot_check_s.fill(-100.0);
+    u.fired_in_window = false;
+    u.passenger_hold_logged = false;
     driving_.reset_drive_tracking(u, last_now_s_);
 }
 
@@ -376,7 +382,9 @@ AdoptResult FleetManager::adopt_closest_vehicle(
     }
     apply_unit_hygiene(u, true);
 
-    const int crew_to_spawn = 1; // Drivers-only mode: 1 driver per adopted vehicle.
+    const int max_pass = adapter_.get_vehicle_max_passengers(target_veh);
+    const int max_seats = (max_pass >= 0) ? (max_pass + 1) : kMaxCrewPerSlot;
+    const int crew_to_spawn = std::max(1, std::min({sc.crew_count, max_seats, kMaxCrewPerSlot}));
 
     u.pending_vehicle_spawn = false;
     u.pending_crew_spawns = crew_to_spawn;
@@ -478,6 +486,12 @@ bool FleetManager::remove_driver(
     u.stuck_attempts = 0;
     u.stuck_timer_s = 0.0;
     u.last_auto_repair_s = -10.0;
+    u.crew_on_foot_style.fill(false);
+    u.crew_fired_in_window.fill(false);
+    u.crew_last_shooting_state.fill(-1);
+    u.crew_last_shoot_check_s.fill(-100.0);
+    u.fired_in_window = false;
+    u.passenger_hold_logged = false;
     transition(u, UnitState::Unspawned, now_s);
     if (active_unit_count(units) == 0) {
         deployed_ = false;

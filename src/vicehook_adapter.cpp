@@ -135,6 +135,19 @@ bool ViceHookNativeAdapter::is_vehicle_seat_free(const EntityRef& veh, int seat_
     return VEHICLE::IS_VEHICLE_SEAT_FREE(to_vh(veh), seat_index) != FALSE;
 }
 
+int ViceHookNativeAdapter::get_vehicle_max_passengers(const EntityRef& veh) {
+    if (!veh.valid()) return -1;
+    const Entity v = to_vh(veh);
+    if (!ENTITY::DOES_ENTITY_EXIST(v)) return -1;
+    return VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v);
+}
+
+int ViceHookNativeAdapter::get_vehicle_model_seats(ModelKey key) {
+    // Avoid truncating 64-bit GTA VI ModelKey values into 32-bit Hash.
+    if (key == 0 || key > 0xFFFFFFFFull) return -1;
+    return VEHICLE::GET_VEHICLE_MODEL_NUMBER_OF_SEATS(static_cast<Hash>(key));
+}
+
 bool ViceHookNativeAdapter::is_vehicle_driveable(const EntityRef& veh) {
     if (!veh.valid()) return false;
     return VEHICLE::IS_VEHICLE_DRIVEABLE(to_vh(veh), FALSE, FALSE) != FALSE;
@@ -213,6 +226,50 @@ bool ViceHookNativeAdapter::is_cop_ped(const EntityRef& ped) {
     const uint32_t cur = PED::GET_PED_RELATIONSHIP_GROUP_HASH(p);
     const uint32_t def = PED::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(p);
     return (cur == kCopRelGroupHash) || (def == kCopRelGroupHash);
+}
+
+bool ViceHookNativeAdapter::has_nearby_on_foot_duo_partner(
+    const EntityRef& veh,
+    const EntityRef& player_ped,
+    const std::vector<EntityRef>& exclude_fleet,
+    float radius_m) {
+    if (!player_ped.valid()) return false;
+    const Entity me = to_vh(player_ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(me)) return false;
+    const uint32_t player_rel = PED::GET_PED_RELATIONSHIP_GROUP_HASH(me);
+    if (player_rel == 0u) return false;
+
+    const Entity anchor = (veh.valid() && ENTITY::DOES_ENTITY_EXIST(to_vh(veh))) ? to_vh(veh) : me;
+    const Vec3 anchor_pos = from_vh_vec(ENTITY::GET_ENTITY_COORDS(anchor, TRUE));
+    const float max_dist_sq = radius_m * radius_m;
+
+    const int total = worldGetAll(VH_WORLD_PEDS, nullptr, 0);
+    if (total <= 0) return false;
+    std::vector<Entity> peds(static_cast<size_t>(total));
+    const int n = worldGetAll(VH_WORLD_PEDS, peds.data(), total);
+    if (n <= 0) return false;
+
+    for (int i = 0; i < n; ++i) {
+        const Entity p = peds[i];
+        if (!p.valid() || p == me) continue;
+        const EntityRef ref = from_vh(p);
+        if (std::find(exclude_fleet.begin(), exclude_fleet.end(), ref) != exclude_fleet.end()) continue;
+        if (!ENTITY::DOES_ENTITY_EXIST(p) || ENTITY::IS_ENTITY_DEAD(p) != FALSE) continue;
+        if (PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE) != FALSE) continue;
+
+        const Vec3 pos = from_vh_vec(ENTITY::GET_ENTITY_COORDS(p, TRUE));
+        const float dx = pos.x - anchor_pos.x;
+        const float dy = pos.y - anchor_pos.y;
+        const float dz = pos.z - anchor_pos.z;
+        if (dx * dx + dy * dy + dz * dz > max_dist_sq) continue;
+
+        const Entity pc = PERSCHAR::_GET_PERSCHAR_INDEX_FROM_PED_INDEX(p);
+        if (!pc.valid()) continue;
+        if (PED::GET_PED_RELATIONSHIP_GROUP_HASH(p) == player_rel) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int ViceHookNativeAdapter::get_player_wanted_level() {
@@ -351,6 +408,13 @@ void ViceHookNativeAdapter::task_enter_vehicle(const EntityRef& ped, const Entit
 void ViceHookNativeAdapter::task_leave_vehicle(const EntityRef& ped, const EntityRef& veh) {
     if (!ped.valid() || !veh.valid()) return;
     TASK::TASK_LEAVE_VEHICLE(to_vh(ped), to_vh(veh), 0, Entity{}, 0, 0);
+}
+
+void ViceHookNativeAdapter::task_leave_any_vehicle(const EntityRef& ped, int p1, int flags) {
+    if (!ped.valid()) return;
+    const Entity p = to_vh(ped);
+    if (!ENTITY::DOES_ENTITY_EXIST(p)) return;
+    TASK::TASK_LEAVE_ANY_VEHICLE(p, p1, flags);
 }
 
 void ViceHookNativeAdapter::task_warp_into_vehicle(const EntityRef& ped, const EntityRef& veh, int seat_index) {

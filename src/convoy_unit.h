@@ -59,7 +59,11 @@ struct ConvoyUnit {
     double last_shoot_check_s = -100.0;
     int last_shooting_state = -1;
     bool fired_in_window = false;
-    bool on_foot_combat_style = false;
+    std::array<double, kMaxCrewPerSlot> crew_last_shoot_check_s = {-100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0};
+    std::array<int, kMaxCrewPerSlot> crew_last_shooting_state = {-1, -1, -1, -1, -1, -1, -1, -1};
+    std::array<bool, kMaxCrewPerSlot> crew_fired_in_window{};
+    std::array<bool, kMaxCrewPerSlot> crew_on_foot_style{};
+    bool passenger_hold_logged = false;
     ActiveDriveKind active_drive_kind = ActiveDriveKind::None;
     EntityRef active_drive_target;
     uint32_t active_drive_style = 0;

@@ -20,36 +20,41 @@ void poll_and_log_shoot_check(
     ConvoyUnit& u,
     double now_s) {
 
-    bool any_shooting = false;
-    bool any_driveby = false;
-    for (const auto& p : u.crew) {
-        if (p.valid() && !adapter.entity_is_dead(p)) {
-            if (adapter.is_ped_shooting(p)) any_shooting = true;
-            if (adapter.is_ped_doing_driveby(p)) any_driveby = true;
+    bool any_latched = false;
+    for (int k = 0; k < kMaxCrewPerSlot; ++k) {
+        const EntityRef p = u.crew[k];
+        if (!p.valid() || adapter.entity_is_dead(p)) continue;
+
+        const bool is_shooting = adapter.is_ped_shooting(p);
+        const bool is_driveby = adapter.is_ped_doing_driveby(p);
+        if (is_shooting) {
+            u.crew_fired_in_window[k] = true;
+        }
+
+        const int shooting = is_shooting ? 1 : 0;
+        const int driveby = is_driveby ? 1 : 0;
+        const double elapsed = now_s - u.crew_last_shoot_check_s[k];
+        const bool interval_due = elapsed >= kShootCheckIntervalS;
+        const bool rising_edge_due = (shooting == 1 && u.crew_last_shooting_state[k] != 1 && elapsed >= kShootEdgeMinIntervalS);
+        if (interval_due || rising_edge_due) {
+            char smsg[112];
+            std::snprintf(smsg, sizeof(smsg),
+                          "Phase5: SHOOT_CHECK slot=%d crew=%d shooting=%d latched=%d driveby=%d",
+                          u.slot_index + 1, k, shooting, u.crew_fired_in_window[k] ? 1 : 0, driveby);
+            diag.log(LogLevel::Info, now_s, smsg);
+            u.crew_last_shooting_state[k] = shooting;
+            u.crew_last_shoot_check_s[k] = now_s;
+            if (interval_due) {
+                u.crew_fired_in_window[k] = false;
+            }
+        } else if (shooting == 0 && u.crew_last_shooting_state[k] == 1) {
+            u.crew_last_shooting_state[k] = 0;
+        }
+        if (u.crew_fired_in_window[k]) {
+            any_latched = true;
         }
     }
-    if (any_shooting) {
-        u.fired_in_window = true;
-    }
-    const int shooting = any_shooting ? 1 : 0;
-    const int driveby = any_driveby ? 1 : 0;
-    const double elapsed = now_s - u.last_shoot_check_s;
-    const bool interval_due = elapsed >= kShootCheckIntervalS;
-    const bool rising_edge_due = (shooting == 1 && u.last_shooting_state != 1 && elapsed >= kShootEdgeMinIntervalS);
-    if (interval_due || rising_edge_due) {
-        char smsg[96];
-        std::snprintf(smsg, sizeof(smsg),
-                      "Phase5: SHOOT_CHECK slot=%d shooting=%d latched=%d driveby=%d",
-                      u.slot_index + 1, shooting, u.fired_in_window ? 1 : 0, driveby);
-        diag.log(LogLevel::Info, now_s, smsg);
-        u.last_shooting_state = shooting;
-        u.last_shoot_check_s = now_s;
-        if (interval_due) {
-            u.fired_in_window = false;
-        }
-    } else if (shooting == 0 && u.last_shooting_state == 1) {
-        u.last_shooting_state = 0;
-    }
+    u.fired_in_window = any_latched;
 }
 
 } // namespace
@@ -135,6 +140,8 @@ EntityRef CombatController::evaluate_threat(
         u.threat_acquired_s = -10.0;
         u.fired_in_window = false;
         u.last_shooting_state = -1;
+        u.crew_fired_in_window.fill(false);
+        u.crew_last_shooting_state.fill(-1);
     }
     return active_threat;
 }
@@ -186,13 +193,13 @@ void CombatController::refresh_combat(
     for (int k = 0; k < kMaxCrewPerSlot; ++k) {
         const EntityRef p = u.crew[k];
         if (!p.valid() || adapter_.entity_is_dead(p)) continue;
-        const bool ped_in_veh = in_vehicle && adapter_.get_vehicle_ped_is_in(p).valid();
-        if (!ped_in_veh && !u.on_foot_combat_style) {
+        const bool ped_in_veh = (in_vehicle || !u.vehicle.valid()) && adapter_.get_vehicle_ped_is_in(p).valid();
+        if (!ped_in_veh && !u.crew_on_foot_style[k]) {
             adapter_.set_ped_on_foot_combat_style(p, true);
-            u.on_foot_combat_style = true;
-        } else if (ped_in_veh && u.on_foot_combat_style) {
+            u.crew_on_foot_style[k] = true;
+        } else if (ped_in_veh && u.crew_on_foot_style[k]) {
             adapter_.set_ped_on_foot_combat_style(p, false);
-            u.on_foot_combat_style = false;
+            u.crew_on_foot_style[k] = false;
         }
         if (k == 0 && config_.disembark_policy == DisembarkPolicy::NeverLeaveDriver && ped_in_veh) {
             continue;

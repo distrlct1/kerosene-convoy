@@ -31,6 +31,8 @@ public:
     EntityRef get_vehicle_ped_is_in(const EntityRef& ped) override;
     EntityRef get_ped_in_seat(const EntityRef& veh, int seat_index) override;
     bool is_vehicle_seat_free(const EntityRef& veh, int seat_index) override;
+    int get_vehicle_max_passengers(const EntityRef& veh) override;
+    int get_vehicle_model_seats(ModelKey key) override;
     bool is_vehicle_driveable(const EntityRef& veh) override;
     bool is_vehicle_locked(const EntityRef& veh) override;
     std::string get_vehicle_display_name(const EntityRef& veh, ModelKey key) override;
@@ -47,6 +49,9 @@ public:
     bool is_story_lead(const EntityRef& ped) override;
     bool is_protected_npc(const EntityRef& ped) override;
     bool is_cop_ped(const EntityRef& ped) override;
+    bool has_nearby_on_foot_duo_partner(
+        const EntityRef& veh, const EntityRef& player_ped,
+        const std::vector<EntityRef>& exclude_fleet, float radius_m) override;
     int get_player_wanted_level() override;
     std::vector<EntityRef> find_hostile_threats(const Vec3& center, float radius_m) override;
     std::vector<EntityRef> find_hostile_threats_excluding(
@@ -64,6 +69,7 @@ public:
     void set_vehicle_on_ground(const EntityRef& veh) override;
     void task_enter_vehicle(const EntityRef& ped, const EntityRef& veh, int seat_index, float speed) override;
     void task_leave_vehicle(const EntityRef& ped, const EntityRef& veh) override;
+    void task_leave_any_vehicle(const EntityRef& ped, int p1, int flags) override;
     void task_warp_into_vehicle(const EntityRef& ped, const EntityRef& veh, int seat_index) override;
     void task_vehicle_escort(const EntityRef& driver, const EntityRef& veh, const EntityRef& target_veh,
                              int mode, float speed_mps, uint32_t driving_style, float min_distance_m) override;

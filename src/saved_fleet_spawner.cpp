@@ -256,13 +256,19 @@ void SavedFleetSpawner::spawn_saved_fleet(
         u.vehicle_adopted = false;
         u.vehicle_label = car.vehicle_label;
         u.custom_name = car.custom_name;
+        const int model_seats = adapter_.get_vehicle_model_seats(car.model_key);
+        const int max_seats = (model_seats > 0) ? model_seats : kMaxCrewPerSlot;
+        const int crew_to_spawn = std::max(1, std::min({sc.crew_count, max_seats, kMaxCrewPerSlot}));
+
         u.pending_vehicle_spawn = true;
-        u.pending_crew_spawns = 1;
+        u.pending_crew_spawns = crew_to_spawn;
 
         spawner_.enqueue(slot_idx, -1, SpawnKind::Vehicle, car.model_key, spawn_pos, spawn_heading, now_s);
-        const ModelKey pkey = resolve_ped_key_fn ? resolve_ped_key_fn(slot_idx, 0) : 0;
-        const Vec3 ped_pos{spawn_pos.x + 1.5f, spawn_pos.y, spawn_pos.z};
-        spawner_.enqueue(slot_idx, 0, SpawnKind::Ped, pkey, ped_pos, spawn_heading, now_s);
+        for (int k = 0; k < crew_to_spawn; ++k) {
+            const ModelKey pkey = resolve_ped_key_fn ? resolve_ped_key_fn(slot_idx, k) : 0;
+            const Vec3 ped_pos{spawn_pos.x + 1.5f * float(k + 1), spawn_pos.y, spawn_pos.z};
+            spawner_.enqueue(slot_idx, k, SpawnKind::Ped, pkey, ped_pos, spawn_heading, now_s);
+        }
 
         batch_car_by_slot_[slot_idx] = car;
         transition(u, UnitState::Spawning, now_s);

@@ -163,7 +163,7 @@ int ConvoyBrain::expand_fleet_slots(int add_count) {
     units_.resize(static_cast<size_t>(next));
     for (int i = cur; i < next; ++i) {
         units_[i].slot_index = i;
-        config_.slots[i].crew_count = 1;
+        config_.slots[i].crew_count = 2;
     }
     return next;
 }
@@ -445,15 +445,27 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
         if (promote_idx >= 1) {
             u.crew[0] = u.crew[promote_idx];
             u.crew_armed[0] = u.crew_armed[promote_idx];
+            u.crew_on_foot_style[0] = u.crew_on_foot_style[promote_idx];
             u.crew[promote_idx] = EntityRef{};
             u.crew_armed[promote_idx] = false;
-            if (u.vehicle.valid() && adapter_.entity_exists(u.vehicle)) {
+            u.crew_on_foot_style[promote_idx] = false;
+            const bool can_warp_driver =
+                u.vehicle.valid() &&
+                adapter_.entity_exists(u.vehicle) &&
+                (!player.in_vehicle || player.vehicle != u.vehicle) &&
+                adapter_.is_vehicle_seat_free(u.vehicle, adapter_.constants().seat_driver);
+            if (can_warp_driver) {
                 adapter_.task_warp_into_vehicle(u.crew[0], u.vehicle, adapter_.constants().seat_driver);
+                adapter_.give_and_select_weapon(
+                    u.crew[0], kWeaponDriverPistolHash, config_.weapons_holstered, u.slot_index + 1, 0);
+                adapter_.set_ped_infinite_ammo_clip(u.crew[0], true);
+                u.crew_armed[0] = true;
             }
             driving_.reset_drive_tracking(u, now_s);
         } else {
             u.crew[0] = EntityRef{};
             u.crew_armed[0] = false;
+            u.crew_on_foot_style[0] = false;
         }
     }
 
@@ -499,6 +511,25 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
         return;
     }
 
+    // Player riding passenger in an escort car: hold/park car (Phase 6 owns chauffeur driving).
+    const bool player_in_unit_car =
+        (player.in_vehicle && player.vehicle.valid() && u.vehicle.valid() && player.vehicle == u.vehicle);
+    if (player_in_unit_car && !player.is_driver) {
+        if (u.active_drive_kind != ActiveDriveKind::None || u.veh_racing_applied) {
+            driving_.stop_companion_chase(u, now_s);
+        }
+        if (!u.passenger_hold_logged) {
+            char pmsg[96];
+            std::snprintf(pmsg, sizeof(pmsg),
+                          "Phase5: PASSENGER_HOLD slot=%d seat_role=passenger",
+                          u.slot_index + 1);
+            diag_.log(LogLevel::Info, now_s, pmsg);
+            u.passenger_hold_logged = true;
+        }
+        return;
+    }
+    u.passenger_hold_logged = false;
+
     // Threat evaluation (respects ROE & story-lead protection)
     const EntityRef active_threat = combat_.evaluate_threat(u, unit_pos, units_, player, now_s);
 
@@ -506,19 +537,42 @@ void ConvoyBrain::tick_unit(ConvoyUnit& u, const PlayerSnapshot& player, double 
         transition(unit, next, t);
     };
 
-    // Detect displaced driver (player took u.vehicle or guard exited vehicle) and detach vehicle.
+    // Detect displaced driver (player took u.vehicle driver seat or guard exited vehicle) and detach vehicle.
     if (u.state == UnitState::Escorting || u.state == UnitState::CombatInVehicle) {
-        const bool player_took_car =
-            (player.in_vehicle && player.vehicle.valid() && u.vehicle.valid() && player.vehicle == u.vehicle);
+        const bool player_took_car = player_in_unit_car && player.is_driver;
         const EntityRef drv_veh = u.crew[0].valid() ? adapter_.get_vehicle_ped_is_in(u.crew[0]) : EntityRef{};
         const bool driver_displaced = (u.vehicle.valid() && u.crew[0].valid() && drv_veh != u.vehicle);
         if (player_took_car || driver_displaced) {
+            const EntityRef taken_veh = u.vehicle;
             const char* reason = player_took_car ? "player_took_vehicle" : "driver_exited_vehicle";
             char dmsg[96];
             std::snprintf(dmsg, sizeof(dmsg),
                           "Phase5: GUARD_DISPLACED slot=%d crew=0 reason=%s",
                           u.slot_index + 1, reason);
             diag_.log(LogLevel::Info, now_s, dmsg);
+            if (player_took_car &&
+                u.crew[1].valid() &&
+                adapter_.entity_exists(u.crew[1]) &&
+                !adapter_.entity_is_dead(u.crew[1]) &&
+                adapter_.get_vehicle_ped_is_in(u.crew[1]) == taken_veh) {
+                const int max_pass = adapter_.get_vehicle_max_passengers(taken_veh);
+                const float veh_spd = adapter_.get_entity_speed_mps(taken_veh);
+                std::vector<EntityRef> exclude_fleet;
+                for (const auto& other : units_) {
+                    for (const auto& p : other.crew) {
+                        if (p.valid()) exclude_fleet.push_back(p);
+                    }
+                }
+                if (max_pass >= 0 && max_pass <= 1 && veh_spd < 3.0f &&
+                    adapter_.has_nearby_on_foot_duo_partner(taken_veh, player.ped, exclude_fleet, 12.0f)) {
+                    adapter_.task_leave_any_vehicle(u.crew[1], 0, 0);
+                    char bmsg[96];
+                    std::snprintf(bmsg, sizeof(bmsg),
+                                  "Phase5: DUO_BAILOUT slot=%d crew=1 max_passengers=%d",
+                                  u.slot_index + 1, max_pass);
+                    diag_.log(LogLevel::Info, now_s, bmsg);
+                }
+            }
             if (u.veh_racing_applied && u.vehicle.valid()) {
                 adapter_.set_vehicle_is_racing(u.vehicle, false);
                 u.veh_racing_applied = false;

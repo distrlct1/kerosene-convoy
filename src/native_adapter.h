@@ -94,6 +94,8 @@ public:
     virtual EntityRef get_vehicle_ped_is_in(const EntityRef& ped) = 0;
     virtual EntityRef get_ped_in_seat(const EntityRef& veh, int seat_index) = 0;
     virtual bool is_vehicle_seat_free(const EntityRef& veh, int seat_index) = 0;
+    virtual int get_vehicle_max_passengers(const EntityRef& veh) { (void)veh; return -1; }
+    virtual int get_vehicle_model_seats(ModelKey key) { (void)key; return -1; }
     virtual bool is_vehicle_driveable(const EntityRef& veh) = 0;
     virtual bool is_vehicle_locked(const EntityRef& veh) = 0;
     virtual std::string get_vehicle_display_name(const EntityRef& veh, ModelKey key) = 0;
@@ -111,6 +113,12 @@ public:
     virtual bool is_story_lead(const EntityRef& ped) = 0;
     virtual bool is_protected_npc(const EntityRef& ped) = 0;
     virtual bool is_cop_ped(const EntityRef& ped) { (void)ped; return false; }
+    virtual bool has_nearby_on_foot_duo_partner(
+        const EntityRef& veh, const EntityRef& player_ped,
+        const std::vector<EntityRef>& exclude_fleet, float radius_m) {
+        (void)veh; (void)player_ped; (void)exclude_fleet; (void)radius_m;
+        return false;
+    }
     virtual int get_player_wanted_level() { return 0; }
     virtual std::vector<EntityRef> find_hostile_threats(const Vec3& center, float radius_m) = 0;
     virtual std::vector<EntityRef> find_hostile_threats_excluding(
@@ -133,6 +141,9 @@ public:
     virtual void set_vehicle_on_ground(const EntityRef& veh) = 0;
     virtual void task_enter_vehicle(const EntityRef& ped, const EntityRef& veh, int seat_index, float speed) = 0;
     virtual void task_leave_vehicle(const EntityRef& ped, const EntityRef& veh) = 0;
+    virtual void task_leave_any_vehicle(const EntityRef& ped, int p1, int flags) {
+        (void)ped; (void)p1; (void)flags;
+    }
     virtual void task_warp_into_vehicle(const EntityRef& ped, const EntityRef& veh, int seat_index) = 0;
     virtual void task_vehicle_escort(const EntityRef& driver, const EntityRef& veh, const EntityRef& target_veh,
                                      int mode, float speed_mps, uint32_t driving_style, float min_distance_m) = 0;

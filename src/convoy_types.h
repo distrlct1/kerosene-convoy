@@ -255,7 +255,7 @@ struct SlotConfig {
     bool enabled = false;
     VehicleMode vehicle_mode = VehicleMode::MatchPlayer;
     ModelKey vehicle_key = 0;
-    int crew_count = 1;
+    int crew_count = 2;
     SeatAssignment seat_assignment = SeatAssignment::Auto;
     std::string ped_archetypes[kMaxCrewPerSlot] = {
         "PrivateSecurity", "PrivateSecurity", "PrivateSecurity", "PrivateSecurity",
